@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.whtdrgn101.VideoMetadataEditor</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MPL-2.0</project_license>
+  <name>Video Metadata Editor</name>
+  <summary>Allows the editing of individual video file metadata and can be used to apply bulk changes to TV series videos.</summary>
+  <developer id="io.github.whtdrgn101">
+    <name>whtdrgn101</name>
+  </developer>
+  <description>
+    <p>
+      A native COSMIC utility for tidying up ripped movies and TV series before
+      they are handed to a media server.
+    </p>
+    <p>
+      Pick a folder, review the video files it holds in a sortable grid, and
+      edit their metadata either one file at a time or in bulk across a whole
+      series.
+    </p>
+  </description>
+  <icon type="remote" width="64" height="64" scale="1">
+    https://github.com/whtdrgn101/cosmic-video-metadata-editor/raw/main/resources/icons/hicolor/scalable/apps/icon.svg
+  </icon>
+  <url type="homepage">https://github.com/whtdrgn101/cosmic-video-metadata-editor</url>
+  <url type="bugtracker">https://github.com/whtdrgn101/cosmic-video-metadata-editor/issues</url>
+  <url type="vcs-browser">https://github.com/whtdrgn101/cosmic-video-metadata-editor</url>
+  <launchable type="desktop-id">io.github.whtdrgn101.VideoMetadataEditor.desktop</launchable>
+  <provides>
+    <id>com.system76.CosmicApplication</id>
+    <binaries>
+      <binary>video-metadata-editor</binary>
+    </binaries>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>AudioVideoEditing</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>video</keyword>
+    <keyword>metadata</keyword>
+    <keyword>movies</keyword>
+    <keyword>tv</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>

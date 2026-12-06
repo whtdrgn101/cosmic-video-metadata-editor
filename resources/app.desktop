@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Video Metadata Editor
+Comment=Allows the editing of individual video file metadata and can be used to apply bulk changes to TV series videos.
+Type=Application
+Icon=io.github.whtdrgn101.VideoMetadataEditor
+Exec=video-metadata-editor
+Terminal=false
+StartupNotify=true
+Categories=AudioVideo;Video;AudioVideoEditing;Utility;
+Keywords=video;metadata;media;movies;tv;mkv;mp4;
