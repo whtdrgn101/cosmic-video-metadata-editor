@@ -30,6 +30,14 @@ struct Localizations;
 pub static LANGUAGE_LOADER: LazyLock<FluentLanguageLoader> = LazyLock::new(|| {
     let loader: FluentLanguageLoader = fluent_language_loader!();
 
+    // Without the fallback language no string in the interface can be
+    // resolved, so there is nothing left to degrade to. `fl!` checks message
+    // ids at compile time, which makes this failure a packaging fault rather
+    // than something a user can provoke.
+    #[allow(
+        clippy::expect_used,
+        reason = "a missing fallback language leaves no usable interface"
+    )]
     loader
         .load_fallback_language(&Localizations)
         .expect("Error while loading fallback language");

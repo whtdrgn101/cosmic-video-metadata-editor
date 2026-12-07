@@ -1,0 +1,160 @@
+# Dependency policy, checked by `just deny` (cargo-deny).
+#
+# This exists mainly because the project carries two git dependencies, one of
+# them unpublished and unmaintained. Advisories and licence drift in the ~900
+# crates that come along with libcosmic are not things a human will notice.
+
+# Checked with the features this application actually builds with, NOT
+# `--all-features`. That is deliberate: libcosmic has optional dependencies
+# that are GPL-3.0-or-later (`cosmic-settings-config`, via
+# pop-os/cosmic-settings-daemon), which are not in this binary and must not be
+# pre-approved here. If a feature is ever enabled that pulls one in, this check
+# should fail and force the decision to be made in the open.
+[graph]
+all-features = false
+
+# ---------------------------------------------------------------------------
+# Security advisories
+# ---------------------------------------------------------------------------
+[advisories]
+version = 2
+# A yanked crate is one the author withdrew; treat it as a problem to fix.
+yanked = "deny"
+# Unmaintained crates are flagged only where this project is the one that
+# chose them. `"all"` reports around a dozen crates deep inside libcosmic's
+# tree — rustybuzz, ttf-parser, zvariant, paste and friends — none of which
+# this project can act on, and an ignore list for them would grow forever
+# until it hid something real. `"workspace"` reports only direct dependencies,
+# which is the signal that is actually actionable: it is what caught `chrono`.
+#
+# Security vulnerabilities are a separate matter and remain an error for every
+# crate in the tree, however deep.
+#
+# This can never flag `fastmkv`: RUSTSEC advisories key on crates.io, and
+# `fastmkv` is not published there. Its maintenance risk is tracked in
+# CLAUDE.md instead.
+unmaintained = "workspace"
+ignore = []
+
+# ---------------------------------------------------------------------------
+# Licences
+# ---------------------------------------------------------------------------
+[licenses]
+version = 2
+# Permissive licences compatible with shipping this MPL-2.0 application.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+# Crates that declare no `license` field. Each expression below was read off
+# the LICENSE file in the crate's own repository, not guessed. Re-check these
+# if the libcosmic pin moves.
+
+# The libcosmic workspace: pop-os/libcosmic ships one MPL-2.0 LICENSE covering
+# the toolkit and its member crates.
+[[licenses.clarify]]
+name = "libcosmic"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+name = "cosmic-config"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+name = "cosmic-config-derive"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+name = "cosmic-launch"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+name = "cosmic-theme"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+name = "iced_accessibility"
+expression = "MPL-2.0"
+license-files = []
+
+# Both come from pop-os/window_clipboard, whose LICENSE is MIT.
+[[licenses.clarify]]
+name = "dnd"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "mime"
+expression = "MIT"
+license-files = []
+
+# Ships a License.md holding the Unlicense text verbatim.
+[[licenses.clarify]]
+name = "apply"
+expression = "Unlicense"
+license-files = []
+
+# `xdgen` is GPL-3.0-only and is a *build* dependency: it generates the desktop
+# entry and appstream metainfo at build time and is not linked into the shipped
+# binary, in the same way a GPL compiler does not make its output GPL. Recorded
+# as an explicit exception so the decision is visible rather than implied.
+[[licenses.exceptions]]
+name = "xdgen"
+allow = ["GPL-3.0-only"]
+
+# ---------------------------------------------------------------------------
+# Banned and duplicated crates
+# ---------------------------------------------------------------------------
+[bans]
+# A dependency tree this size always carries duplicate versions; warn so the
+# count is visible without failing the build over someone else's upgrade pace.
+multiple-versions = "warn"
+# A wildcard version requirement means an unreviewed upgrade can arrive
+# silently.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# ---------------------------------------------------------------------------
+# Where crates may come from
+# ---------------------------------------------------------------------------
+[sources]
+unknown-registry = "deny"
+# This is the check that matters most here: a git dependency must be listed
+# below to be allowed, so adding another is a deliberate act rather than
+# something that slips in.
+unknown-git = "deny"
+
+allow-git = [
+    # Matroska tag editing. Unpublished, unmaintained since 2026-10-02, and
+    # pinned to an exact revision in Cargo.toml. See CLAUDE.md before moving
+    # that pin. This is the entry to think hardest about.
+    "https://github.com/monomadic/fastmkv.git",
+    # Forks libcosmic depends on, outside the pop-os organisation.
+    "https://github.com/iced-rs/cryoglyph.git",
+    "https://github.com/jackpot51/rust-atomicwrites",
+    "https://github.com/wash2/accesskit",
+]
+
+# libcosmic is not published to crates.io and pulls much of its tree from
+# pop-os git repositories. Trusting the organisation is implied by using the
+# toolkit at all; listing them one by one would only churn.
+[sources.allow-org]
+github = ["pop-os"]

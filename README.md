@@ -90,11 +90,14 @@ A [justfile](./justfile) is included for the [casey/just][just] command runner.
 - `just install` installs the project into the system
 - `just vendor` creates a vendored tarball
 - `just build-vendored` compiles with vendored dependencies from that tarball
-- `just check` runs clippy over the crate and its tests
+- `just lint` runs every gate below, in the order CI runs them
+- `just fmt` formats the tree; `just fmt-check` fails if anything is unformatted
+- `just check` runs clippy over the crate and its tests, failing on any warning
 - `just check-json` can be used by IDEs that support LSP
 - `just test` runs the unit tests
 - `just coverage` reports test coverage and fails below 90%
 - `just coverage-html` writes a browsable coverage report
+- `just deny` audits dependencies for advisories, licenses and sources
 
 The tests write to real containers, using the small fixtures in
 [fixtures/](./fixtures) copied into a temporary directory. They need neither
@@ -103,12 +106,22 @@ network access nor `ffmpeg`.
 The project tracks the `main` branch of libcosmic, which needs a recent stable
 Rust toolchain.
 
-Coverage reporting additionally needs:
+Lint levels are set in [Cargo.toml](./Cargo.toml)'s `[lints]` tables rather
+than on the clippy command line, so `cargo check`, a plain build and
+rust-analyzer in an editor all report exactly what CI will fail on. `unsafe`
+code is forbidden outright, and `unwrap`/`expect`/`panic!` are denied outside
+tests.
+
+The full gate additionally needs:
 
 ```sh
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov --locked
+cargo install cargo-deny --locked
 ```
+
+[CI](./.github/workflows/ci.yml) runs the same `just` recipes on every push and
+pull request.
 
 ## Translators
 

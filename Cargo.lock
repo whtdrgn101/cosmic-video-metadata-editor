@@ -5401,10 +5401,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "video-metadata-editor"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "fastmkv",
  "i18n-embed",
  "i18n-embed-fl",
+ "jiff 1.1.0",
  "libcosmic",
  "lofty",
  "open",

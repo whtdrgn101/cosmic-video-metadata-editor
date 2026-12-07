@@ -94,8 +94,6 @@ fn read_tagged(path: &Path) -> Result<TaggedFile, MetadataError> {
         .map_err(|error| MetadataError::Refused(error.to_string()))
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +258,4 @@ mod tests {
             "unexpected error: {error:?}"
         );
     }
-
 }

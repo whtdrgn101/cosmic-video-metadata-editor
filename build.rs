@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Expands the desktop entry and the appstream metainfo from the Fluent
+//! strings, so the application's name and description are written once.
+
+// There is no graceful degradation available to a build script: if the desktop
+// entry cannot be generated the package is incomplete, and aborting the build
+// with the cause is the correct outcome.
+#![allow(clippy::unwrap_used)]
+
 use std::{env, fs, path::Path};
 use xdgen::{App, Context, FluentString};
 

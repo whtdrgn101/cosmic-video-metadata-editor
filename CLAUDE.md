@@ -29,15 +29,44 @@ renaming, a settings page. Do not claim otherwise in docs or commits.
 | Build (debug) | `just build-debug` |
 | Build (release) | `just` or `just build-release` |
 | Run | `just run` |
-| Lint | `just check` — clippy with `-W clippy::pedantic`, crate **and** tests |
+| Format | `just fmt` |
+| Lint | `just check` — clippy over the crate **and** tests, `-D warnings` |
 | Test | `just test` |
 | Coverage | `just coverage` — fails below 90% line coverage |
 | Coverage report | `just coverage-html`, `just coverage-missing` |
+| Dependency audit | `just deny` — advisories, licenses, bans, sources |
+| **Everything** | **`just lint`** — every gate, in CI's order |
 
-**The tree must stay clean under `just check`.** Pedantic clippy is the project
-standard, not an optional extra. When a pedantic lint is genuinely wrong for the
-situation, silence it narrowly with `#[allow(...)]` plus a comment saying why —
-do not loosen the lint level for the crate.
+**`just lint` is the definition of done**, not `just test`. It runs
+`fmt-check`, `check`, `test`, `coverage` and `deny` in the same order
+`.github/workflows/ci.yml` does, so a green run locally means a green run in
+CI.
+
+**Lint levels live in `Cargo.toml`, not on the command line.** The `[lints.rust]`
+and `[lints.clippy]` tables are what make pedantic clippy apply to `cargo
+check`, `cargo build` and rust-analyzer in an editor — not only to `just
+check`. Do not move them back to a `-W` flag: that would make the editor stop
+showing what CI will fail on.
+
+What is denied, and why it is denied rather than warned:
+
+- `pedantic` — the project standard, with `priority = -1` so a narrow
+  `#[allow(...)]` still wins. When a pedantic lint is genuinely wrong for the
+  situation, silence it narrowly with a comment saying why; never loosen the
+  level for the crate.
+- `unsafe_code` is **forbidden** (not merely denied, so it cannot be
+  re-allowed). A malformed container must produce an error, not undefined
+  behaviour.
+- `unwrap_used`, `expect_used`, `panic` — the rule under Conventions, now
+  enforced by the compiler instead of by review. Tests are exempt via
+  `#![cfg_attr(test, allow(...))]` at the crate root in `main.rs`; `clippy
+  --all-targets` still lints the binary with `cfg(test)` off, which is where a
+  stray `unwrap` in application code gets caught. `build.rs` allows them per
+  file, because a build script has nothing to degrade to.
+- `just check` additionally passes `-D warnings`, which catches the clippy
+  lints that are warn-by-default (style, complexity, perf) and rustc's own
+  warnings such as dead code. Clippy groups set to `deny` in `Cargo.toml` do
+  not cover those.
 
 Do not launch the GUI to "verify" a change unless asked. It opens a window on the
 author's live desktop and steals focus. `cargo check`, `just check` and
@@ -156,7 +185,49 @@ not of the window.
 - **Unit tests live beside the code** in `#[cfg(test)] mod tests`, and name the
   behaviour they pin (`non_recursive_scan_stays_in_the_root`), not the function.
   Tests are linted at the same pedantic level as the crate.
-- Format with `cargo fmt`. Rust 2024 edition.
+- Format with `cargo fmt`. Rust 2024 edition. `just fmt-check` gates it, so
+  formatting drift fails the build rather than accumulating.
+
+## Dependency policy
+
+`deny.toml` is checked by `just deny` (cargo-deny) and exists mainly because
+this project carries git dependencies — one of them unpublished and
+unmaintained — plus roughly 900 transitive crates from libcosmic that nobody
+is going to audit by hand.
+
+Four decisions in it are deliberate and should not be casually changed:
+
+- **`all-features = false`.** The graph is checked with the features this
+  application actually builds, not `--all-features`. libcosmic has optional
+  dependencies that are GPL-3.0-or-later (`cosmic-settings-config`, via
+  pop-os/cosmic-settings-daemon). Those are not in this binary. Checking with
+  `--all-features` would force them to be pre-approved; checking the real graph
+  means that if a feature is ever enabled that pulls one in, `just deny` fails
+  and the decision gets made in the open.
+- **`unmaintained = "workspace"`.** Only direct dependencies are flagged.
+  `"all"` reports six crates deep inside libcosmic's tree — rustybuzz,
+  ttf-parser, zvariant, zbus_names, paste, basic-toml — none of which this
+  project can act on, and an ignore list for them would grow until it hid
+  something real. The workspace scope is what caught `chrono`. **Security
+  vulnerabilities remain an error for every crate in the tree, however deep**;
+  only the unmaintained *advisory* is scoped.
+- **`unknown-git = "deny"` with an explicit `allow-git`.** Adding a git
+  dependency has to be a deliberate act. The `pop-os` org is allowed wholesale
+  via `allow-org`, since trusting it is implied by using libcosmic at all.
+- **`[[licenses.clarify]]` entries.** Ten crates declare no `license` field.
+  Each expression was read off the LICENSE file in that crate's own repository,
+  not guessed: the libcosmic workspace members are MPL-2.0, `dnd` and `mime`
+  come from pop-os/window_clipboard (MIT), and `apply` ships the Unlicense
+  text. Re-check these if the libcosmic pin moves.
+
+`xdgen` is GPL-3.0-only and is recorded as an explicit licence exception. It is
+a **build** dependency: it generates the desktop entry and metainfo at build
+time and is not linked into the shipped binary, the same way a GPL compiler
+does not make its output GPL.
+
+**Dates use [`jiff`](https://crates.io/crates/jiff), not `chrono`.** `chrono` is
+unmaintained (RUSTSEC-2026-0543) and was a direct dependency used for exactly
+one thing: rendering a file's modification time. Do not reintroduce it.
 
 ## libcosmic notes worth remembering
 

@@ -97,7 +97,6 @@ fn convert_error(error: fastmkv::Error) -> MetadataError {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

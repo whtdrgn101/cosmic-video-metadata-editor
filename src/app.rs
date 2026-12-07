@@ -6,8 +6,7 @@ use crate::config::Config;
 use crate::fl;
 use crate::media::{
     Column, EditFields, Genre, MediaFile, MediaTags, MetadataError, PlannedChange, ScanOutcome,
-    WriteOutcome,
-    WriteReport, metadata, scanner,
+    WriteOutcome, WriteReport, metadata, scanner,
 };
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config;
@@ -940,8 +939,7 @@ impl AppModel {
             .push(self.values_summary())
             .push(widget::text::caption(fl!("confirm-unchanged")))
             .push_maybe(
-                (skipped > 0)
-                    .then(|| widget::text::body(fl!("confirm-skipped", count = skipped))),
+                (skipped > 0).then(|| widget::text::body(fl!("confirm-skipped", count = skipped))),
             )
             .push(
                 listed
@@ -1325,10 +1323,10 @@ impl AppModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::metadata::scratch::Scratch as MetaScratch;
     use cosmic::Application as _;
     use cosmic::iced::keyboard::key::Physical;
     use std::time::{Duration, SystemTime};
-    use crate::media::metadata::scratch::Scratch as MetaScratch;
 
     const ROOT: &str = "/media/tv";
 
@@ -2441,7 +2439,9 @@ mod tests {
         let path = app.checked_paths().remove(0);
 
         let _ = app.update(Message::Update);
-        let _ = app.update(Message::PlanPrepared(metadata::plan(std::slice::from_ref(&path))));
+        let _ = app.update(Message::PlanPrepared(metadata::plan(std::slice::from_ref(
+            &path,
+        ))));
         let _ = app.update(Message::DismissModal);
 
         assert_eq!(app.modal, None);
@@ -2495,10 +2495,7 @@ mod tests {
             let text = error_text("episode.mkv", &error);
 
             assert!(text.contains("episode.mkv"), "missing the name: {text}");
-            assert!(
-                text.contains(error.detail()),
-                "missing the reason: {text}"
-            );
+            assert!(text.contains(error.detail()), "missing the reason: {text}");
         }
     }
 

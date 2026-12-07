@@ -5,18 +5,37 @@ edition = "2024"
 license = "MPL-2.0"
 description = "Allows the editing of individual video file metadata and can be used to apply bulk changes to TV series videos."
 repository = "https://github.com/whtdrgn101/cosmic-video-metadata-editor"
+# An application, not a library: there is nothing to publish to crates.io.
+publish = false
+
+# Lint configuration lives here rather than on the `cargo clippy` command line
+# so that `cargo check`, `cargo build` and rust-analyzer in an editor all apply
+# the same rules. `just check` therefore needs no lint flags of its own.
+[lints.rust]
+# Nothing in this crate needs it, and a media-file editor has no business
+# reaching for it: a malformed container must produce an error, not undefined
+# behaviour.
+unsafe_code = "forbid"
+
+[lints.clippy]
+# `priority = -1` lets the individual lints below, and any narrow
+# `#[allow(...)]`, override the group rather than fight it.
+pedantic = { level = "deny", priority = -1 }
+# CLAUDE.md forbids these outside tests: a lost preference or an unreadable
+# directory must never take the window down. Tests are exempted at the crate
+# root in `main.rs`, and build scripts allow them per file.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = [
-    "std",
-    "clock",
-] }
 fastmkv = { git = "https://github.com/monomadic/fastmkv.git", rev = "dbcd85c93e14ad5f4ff679473e5f5efb065f44fc", version = "0.1.0" }
 i18n-embed = { version = "0.16", features = [
     "fluent-system",
     "desktop-requester",
 ] }
 i18n-embed-fl = "0.10"
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 lofty = "0.26"
 open = "5.3.2"
 rust-embed = "8.8.0"
@@ -28,6 +47,9 @@ xdgen = "0.1"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
+# Stated alongside the git source so this is not a wildcard requirement; a
+# libcosmic major bump should be a decision, not a silent `cargo update`.
+version = "1.0"
 # See https://github.com/pop-os/libcosmic/blob/master/Cargo.toml for available features.
 # Remove features if not needed.
 features = [

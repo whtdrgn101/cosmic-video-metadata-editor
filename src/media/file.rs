@@ -2,15 +2,19 @@
 
 //! The in-memory representation of a discovered video file.
 
-use chrono::{DateTime, Local};
 use cosmic::iced::Length;
 use cosmic::widget::Icon;
 use cosmic::widget::icon;
 use cosmic::widget::table::{ItemCategory, ItemInterface};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// Shown in place of a modification time that is unavailable.
+const UNKNOWN_TIME: &str = "\u{2014}";
 
 /// A video file found by a scan.
 ///
@@ -81,7 +85,7 @@ impl MediaFile {
 
         Self {
             size_display: format_size(size),
-            modified_display: modified.map_or_else(|| "—".to_string(), format_timestamp),
+            modified_display: modified.map_or_else(|| UNKNOWN_TIME.to_owned(), format_timestamp),
             sort_key,
             search_key,
             path,
@@ -243,16 +247,60 @@ fn format_size(bytes: u64) -> String {
 }
 
 /// Formats a modification time in the local time zone.
+///
+/// A time the platform cannot represent yields the same dash as a file with no
+/// modification time at all: a timestamp column is not worth failing a scan
+/// over. `TimeZone::system()` falls back to UTC rather than failing when no
+/// time zone database is readable.
 #[must_use]
 fn format_timestamp(time: SystemTime) -> String {
-    DateTime::<Local>::from(time)
-        .format("%Y-%m-%d %H:%M")
+    let Ok(timestamp) = Timestamp::try_from(time) else {
+        return UNKNOWN_TIME.to_owned();
+    };
+
+    timestamp
+        .to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
         .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_modification_time_is_rendered_to_the_minute_in_local_time() {
+        let formatted =
+            format_timestamp(SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000));
+
+        // The actual value depends on the machine's time zone, so the shape is
+        // what gets pinned: `YYYY-MM-DD HH:MM`.
+        let bytes = formatted.as_bytes();
+        assert_eq!(formatted.len(), 16, "unexpected rendering: {formatted}");
+        assert_eq!(bytes[4], b'-', "{formatted}");
+        assert_eq!(bytes[7], b'-', "{formatted}");
+        assert_eq!(bytes[10], b' ', "{formatted}");
+        assert_eq!(bytes[13], b':', "{formatted}");
+        assert_eq!(
+            formatted.chars().filter(char::is_ascii_digit).count(),
+            12,
+            "{formatted}"
+        );
+    }
+
+    #[test]
+    fn a_time_the_calendar_cannot_represent_shows_the_same_dash_as_no_time() {
+        // Roughly the year 14650, past the end of the representable range.
+        let far_future = SystemTime::UNIX_EPOCH + Duration::from_secs(400_000_000_000);
+
+        assert_eq!(format_timestamp(far_future), UNKNOWN_TIME);
+        assert_eq!(
+            MediaFile::new(PathBuf::from("/media/a.mkv"), Path::new("/media"), 1, None)
+                .modified_display,
+            UNKNOWN_TIME,
+        );
+    }
 
     #[test]
     fn formats_sizes_in_binary_units() {

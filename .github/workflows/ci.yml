@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch makes an in-flight run redundant.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep CI output readable: a backtrace only matters when something fails.
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Lint, test and audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # libcosmic links against Wayland, xkbcommon and libdrm, and drm-sys
+      # generates bindings with bindgen, which needs clang.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang \
+            libdrm-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component clippy --component rustfmt --component llvm-tools-preview
+          rustup default stable
+
+      # Shares one compiled dependency tree across every step below. libcosmic
+      # is a large tree and dominates the run without this.
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-deny,cargo-llvm-cov
+
+      # Formatting needs no build, so it fails fastest and goes first.
+      - name: Formatting
+        run: just fmt-check
+
+      - name: Clippy
+        run: just check
+
+      - name: Tests
+        run: just test
+
+      - name: Coverage (fails below 90% lines)
+        run: just coverage
+
+      # Last because it is the step most likely to fail for a reason outside
+      # this repository: a new advisory can turn it red without a code change.
+      - name: Dependency audit
+        run: just deny

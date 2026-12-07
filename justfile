@@ -49,9 +49,19 @@ build-release *args: (build-debug '--release' args)
 # Compiles release profile with vendored dependencies
 build-vendored *args: vendor-extract (build-release '--frozen --offline' args)
 
-# Runs a clippy check over the crate and its tests
+# Formats the source tree
+fmt:
+    cargo fmt --all
+
+# Fails if any source file is not formatted
+fmt-check:
+    cargo fmt --all --check
+
+# Runs a clippy check over the crate and its tests, failing on any warning.
+# Lint levels live in Cargo.toml's [lints] tables so that `cargo check`, a
+# plain build and rust-analyzer all apply exactly these rules too.
 check *args:
-    cargo clippy --all-targets --all-features --locked {{args}} -- -W clippy::pedantic
+    cargo clippy --all-targets --all-features --locked {{args}} -- -D warnings
 
 # Runs a clippy check with JSON message format
 check-json: (check '--message-format=json')
@@ -72,6 +82,13 @@ coverage-html *args:
 # Lists the lines no test reaches
 coverage-missing *args:
     cargo llvm-cov --locked --show-missing-lines {{args}}
+
+# Audits dependencies for advisories, licenses, bans and sources
+deny *args:
+    cargo deny check {{args}}
+
+# Every gate, in the order CI runs them. This is the definition of done.
+lint: fmt-check check test coverage deny
 
 # Run the application for testing purposes
 run *args:

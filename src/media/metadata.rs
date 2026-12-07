@@ -135,9 +135,7 @@ impl MetadataError {
     /// Not localized: it comes from a library or from the operating system.
     pub fn detail(&self) -> &str {
         match self {
-            Self::UnsupportedContainer(detail)
-            | Self::Io(detail)
-            | Self::Refused(detail) => detail,
+            Self::UnsupportedContainer(detail) | Self::Io(detail) | Self::Refused(detail) => detail,
         }
     }
 }
@@ -377,10 +375,8 @@ pub(crate) mod scratch {
         /// Make an empty directory named after the test using it.
         pub fn new(label: &str) -> Self {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "vme-{label}-{}-{unique}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("vme-{label}-{}-{unique}", std::process::id()));
             drop(fs::remove_dir_all(&dir));
             fs::create_dir_all(&dir).expect("create scratch directory");
             Self { dir }
