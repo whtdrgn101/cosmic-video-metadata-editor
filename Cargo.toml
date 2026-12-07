@@ -2,6 +2,9 @@
 name = "video-metadata-editor"
 version = "0.1.0"
 edition = "2024"
+# Matches rust-toolchain.toml. `Option::map_or_default` needs it, and
+# clippy::incompatible_msrv uses it to catch a newer API slipping in.
+rust-version = "1.100"
 license = "MPL-2.0"
 description = "Allows the editing of individual video file metadata and can be used to apply bulk changes to TV series videos."
 repository = "https://github.com/whtdrgn101/cosmic-video-metadata-editor"

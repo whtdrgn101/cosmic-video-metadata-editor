@@ -26,6 +26,7 @@ renaming, a settings page. Do not claim otherwise in docs or commits.
 
 | Task | Command |
 | --- | --- |
+| Toolchain | pinned by `rust-toolchain.toml`; rustup installs it on first use |
 | Build (debug) | `just build-debug` |
 | Build (release) | `just` or `just build-release` |
 | Run | `just run` |
@@ -41,6 +42,20 @@ renaming, a settings page. Do not claim otherwise in docs or commits.
 `fmt-check`, `check`, `test`, `coverage` and `deny` in the same order
 `.github/workflows/ci.yml` does, so a green run locally means a green run in
 CI.
+
+**The toolchain is pinned in `rust-toolchain.toml`** (currently 1.100.1, with
+`clippy`, `rustfmt` and `llvm-tools-preview`). This is not optional bookkeeping:
+`Cargo.toml` denies the whole `clippy::pedantic` group, so a floating `stable`
+means **any new Rust release can turn CI red with no code change**. That is
+exactly what happened once — the author's machine was on 1.97.1 while CI
+installed 1.100.1, and `assert_is_empty` and `map_unwrap_or` began firing on 18
+call sites that had always been clean locally.
+
+To upgrade the toolchain: bump `channel`, run `just lint`, fix whatever the new
+clippy finds, and commit the bump together with its fixes. Never bump it in a
+commit that does anything else. `rust-version` in `Cargo.toml` tracks the same
+number so `clippy::incompatible_msrv` catches a newer API slipping in;
+`Option::map_or_default` already requires 1.100.
 
 **Lint levels live in `Cargo.toml`, not on the command line.** The `[lints.rust]`
 and `[lints.clippy]` tables are what make pedantic clippy apply to `cargo
@@ -67,6 +82,16 @@ What is denied, and why it is denied rather than warned:
   lints that are warn-by-default (style, complexity, perf) and rustc's own
   warnings such as dead code. Clippy groups set to `deny` in `Cargo.toml` do
   not cover those.
+
+**Editor diagnostics must match CI.** rust-analyzer defaults to `cargo check`,
+which ignores every `clippy::` lint that `Cargo.toml` denies — so an editor left
+on defaults stays silent about the things `just check` fails on.
+`.zed/settings.json` points rust-analyzer at clippy for exactly that reason
+(`cargo.allTargets` is already true by default, so test code is linted too).
+Keep an equivalent setting for any other editor. If diagnostics look stale after
+a toolchain or lint change, restart the language server: editing
+`.zed/settings.json` is one way, and it is why a batch of errors can appear to
+vanish on its own.
 
 Do not launch the GUI to "verify" a change unless asked. It opens a window on the
 author's live desktop and steals focus. `cargo check`, `just check` and

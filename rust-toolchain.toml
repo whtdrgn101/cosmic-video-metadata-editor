@@ -1,0 +1,16 @@
+# Pins the toolchain so that CI, this repository's `just` recipes and an editor's
+# rust-analyzer all use the same rustc and the same clippy.
+#
+# This matters more than usual here: Cargo.toml denies the whole
+# `clippy::pedantic` group, so a floating `stable` means any new Rust release
+# can turn CI red without a line of code changing. That is exactly what
+# happened at 1.97 -> 1.100, where `assert_is_empty` and `map_unwrap_or` began
+# firing. Pinning makes a toolchain upgrade a deliberate commit that carries
+# its own lint fixes.
+#
+# To upgrade: bump `channel`, run `just lint`, fix what the new clippy finds,
+# and commit the two together.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt", "llvm-tools-preview"]
+profile = "minimal"

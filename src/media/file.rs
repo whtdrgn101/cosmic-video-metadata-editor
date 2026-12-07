@@ -62,19 +62,16 @@ impl MediaFile {
     pub fn new(path: PathBuf, root: &Path, size: u64, modified: Option<SystemTime>) -> Self {
         let file_name = path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
 
         let extension = path
             .extension()
-            .map(|ext| ext.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|ext| ext.to_string_lossy().to_lowercase());
 
         let relative_dir = path
             .parent()
             .and_then(|parent| parent.strip_prefix(root).ok())
-            .map(|relative| relative.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|relative| relative.to_string_lossy().into_owned());
 
         let sort_key = file_name.to_lowercase();
         let search_key = if relative_dir.is_empty() {

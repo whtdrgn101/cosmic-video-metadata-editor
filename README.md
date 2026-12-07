@@ -103,8 +103,13 @@ The tests write to real containers, using the small fixtures in
 [fixtures/](./fixtures) copied into a temporary directory. They need neither
 network access nor `ffmpeg`.
 
-The project tracks the `main` branch of libcosmic, which needs a recent stable
-Rust toolchain.
+The Rust toolchain is pinned by [rust-toolchain.toml](./rust-toolchain.toml);
+rustup installs the right version and components on the first `cargo` command,
+so no setup step is needed. The pin exists because the project denies the whole
+`clippy::pedantic` group, which would otherwise let a new Rust release break CI
+without a code change.
+
+The project tracks the `main` branch of libcosmic.
 
 Lint levels are set in [Cargo.toml](./Cargo.toml)'s `[lints]` tables rather
 than on the clippy command line, so `cargo check`, a plain build and
@@ -121,7 +126,11 @@ cargo install cargo-deny --locked
 ```
 
 [CI](./.github/workflows/ci.yml) runs the same `just` recipes on every push and
-pull request.
+pull request, using the pinned toolchain.
+
+Because `cargo check` ignores clippy lints, an editor left on rust-analyzer's
+defaults will not show what CI fails on. [.zed/settings.json](./.zed/settings.json)
+points rust-analyzer at clippy; set the equivalent in another editor.
 
 ## Translators
 

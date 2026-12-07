@@ -63,7 +63,8 @@ mod tests {
 
     #[test]
     fn the_fallback_language_is_loaded() {
-        assert!(!localizer().available_languages().unwrap().is_empty());
+        let languages = localizer().available_languages().unwrap();
+        assert!(!languages.is_empty(), "no language is available");
     }
 
     #[test]

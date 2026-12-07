@@ -128,7 +128,7 @@ mod tests {
         names.sort();
 
         assert_eq!(names, ["ep1.mp4", "ep2.MKV", "movie.mkv"]);
-        assert!(outcome.errors.is_empty());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -217,7 +217,7 @@ mod tests {
         let root = fixture("not-a-dir");
         let outcome = scan_directory(&root.join("movie.mkv"), &Config::default());
 
-        assert!(outcome.files.is_empty());
+        assert!(outcome.files.is_empty(), "{:?}", outcome.files);
         assert_eq!(outcome.errors.len(), 1);
 
         fs::remove_dir_all(&root).unwrap();

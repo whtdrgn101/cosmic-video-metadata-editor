@@ -1381,7 +1381,7 @@ mod tests {
         app.apply_scan(outcome(&["a.mp4"]));
 
         assert!(app.scanning, "the in-flight scan should still be awaited");
-        assert!(app.files.is_empty());
+        assert!(app.files.is_empty(), "{:?}", app.files);
     }
 
     #[test]
@@ -1453,9 +1453,9 @@ mod tests {
 
         assert_eq!(app.scan_root, Some(tempdir.clone()));
         assert!(app.scanning);
-        assert!(app.files.is_empty());
+        assert!(app.files.is_empty(), "{:?}", app.files);
         assert!(app.checked.is_empty());
-        assert!(app.filter.is_empty());
+        assert_eq!(app.filter, "");
         assert_eq!(app.scan_errors, 0);
         assert_eq!(app.config.last_directory, Some(tempdir));
     }
@@ -2012,7 +2012,7 @@ mod tests {
         let Message::ScanCompleted(outcome) = message else {
             panic!("expected a completed scan");
         };
-        assert!(outcome.files.is_empty());
+        assert!(outcome.files.is_empty(), "{:?}", outcome.files);
         assert_eq!(outcome.errors.len(), 1);
     }
 

@@ -109,8 +109,7 @@ pub fn summarize(outcomes: &[WriteOutcome]) -> WriteReport {
             Err(error) => {
                 let name = path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|name| name.to_string_lossy().into_owned());
                 report.failures.push((name, error.clone()));
             }
         }
@@ -202,8 +201,7 @@ pub fn write(path: &Path, fields: &EditFields) -> Result<(), MetadataError> {
 fn extension_of(path: &Path) -> String {
     path.extension()
         .or_else(|| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 /// What writing the editor's values to one file would do.
@@ -229,8 +227,7 @@ impl PlannedChange {
     pub fn file_name(&self) -> String {
         self.path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|name| name.to_string_lossy().into_owned())
     }
 }
 
@@ -318,8 +315,7 @@ fn temp_path(path: &Path) -> Result<PathBuf, MetadataError> {
     let parent = path.parent().unwrap_or(Path::new("."));
     let stem = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let pid = std::process::id();
     for attempt in 0..u16::MAX {
         let candidate = parent.join(format!(".{stem}.{pid}.{attempt}.{TEMP_SUFFIX}"));
@@ -576,7 +572,7 @@ mod tests {
         ];
 
         for error in cases {
-            assert!(!error.detail().is_empty());
+            assert_ne!(error.detail(), "");
             assert_eq!(error.to_string(), error.detail());
         }
     }
@@ -775,7 +771,8 @@ mod tests {
 
     #[test]
     fn a_plan_of_nothing_is_empty() {
-        assert!(plan(&[]).is_empty());
+        let changes = plan(&[]);
+        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[test]
@@ -800,6 +797,7 @@ mod tests {
 
     #[test]
     fn applying_nothing_writes_nothing() {
-        assert!(apply(&[], &all_fields()).is_empty());
+        let outcomes = apply(&[], &all_fields());
+        assert!(outcomes.is_empty(), "{outcomes:?}");
     }
 }

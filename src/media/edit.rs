@@ -160,7 +160,7 @@ mod tests {
         fields.set_year("1999");
         fields.set_year("");
 
-        assert!(fields.year_input.is_empty());
+        assert_eq!(fields.year_input, "");
         assert!(!fields.year_is_invalid());
     }
 

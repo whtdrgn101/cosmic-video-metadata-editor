@@ -1,0 +1,22 @@
+{
+  "//": [
+    "Makes Zed's rust-analyzer report what CI reports.",
+    "rust-analyzer defaults to `cargo check`, which ignores the clippy lints",
+    "that Cargo.toml denies, so the editor stays quiet about things `just",
+    "check` and CI fail on. Pointing it at clippy closes that gap;",
+    "rust-analyzer's cargo.allTargets already defaults to true, so test code",
+    "is linted too.",
+    "Note for the Flatpak build of Zed: its sandbox PATH is /app/bin:/usr/bin",
+    "and holds no cargo, so rust-analyzer cannot run this until cargo is",
+    "reachable -- see CLAUDE.md."
+  ],
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "check": {
+          "command": "clippy"
+        }
+      }
+    }
+  }
+}

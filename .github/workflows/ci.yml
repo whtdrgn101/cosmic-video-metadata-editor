@@ -21,7 +21,7 @@ jobs:
     name: Lint, test and audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # libcosmic links against Wayland, xkbcommon and libdrm, and drm-sys
       # generates bindings with bindgen, which needs clang.
@@ -35,11 +35,19 @@ jobs:
             libxkbcommon-dev \
             pkg-config
 
-      - name: Install the Rust toolchain
+      # The version and components come from rust-toolchain.toml, so CI cannot
+      # drift onto a newer stable and start failing pedantic lints that the
+      # author's machine has never seen. Asking for the active toolchain is
+      # what triggers the install.
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # Printed so that a future mismatch is one glance away in the log.
+      - name: Report versions
         run: |
-          rustup toolchain install stable --profile minimal \
-            --component clippy --component rustfmt --component llvm-tools-preview
-          rustup default stable
+          rustc --version
+          cargo clippy --version
+          cargo fmt --version
 
       # Shares one compiled dependency tree across every step below. libcosmic
       # is a large tree and dominates the run without this.
