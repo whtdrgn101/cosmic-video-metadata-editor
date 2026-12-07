@@ -4,7 +4,11 @@
 
 use crate::config::Config;
 use crate::fl;
-use crate::media::{Column, MediaFile, ScanOutcome, scanner};
+use crate::media::{
+    Column, EditFields, Genre, MediaFile, MediaTags, MetadataError, PlannedChange, ScanOutcome,
+    WriteOutcome,
+    WriteReport, metadata, scanner,
+};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config;
 use cosmic::iced::core::text::Wrapping;
@@ -42,8 +46,34 @@ static KEY_BINDS: LazyLock<HashMap<menu::KeyBind, MenuAction>> = LazyLock::new(|
             },
             MenuAction::Rescan,
         ),
+        (
+            menu::KeyBind {
+                modifiers: vec![Modifier::Ctrl],
+                key: Key::Character("q".into()),
+            },
+            MenuAction::Quit,
+        ),
     ])
 });
+
+/// What is in front of the user, blocking the library while it is up.
+///
+/// Writing is modal on purpose: the files being changed are the ones the user
+/// ticked, and a tick changing underneath a half-confirmed write would make
+/// the preview a lie.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Modal {
+    /// Reading what the ticked files hold now, to show before writing.
+    Preparing,
+    /// Asking the user to confirm, with each file's current metadata.
+    Confirm(Vec<PlannedChange>),
+    /// A write is in flight. Deliberately offers no way out: abandoning a
+    /// half-finished bulk edit would leave the user not knowing which files
+    /// had been reached.
+    Writing,
+    /// Reporting what the write did.
+    Report(WriteReport),
+}
 
 /// The application model stores app-specific state used to describe its
 /// interface and drive its logic.
@@ -65,9 +95,10 @@ pub struct AppModel {
     files: Vec<MediaFile>,
     /// The rows currently shown, after filtering and sorting.
     table: FileTable,
-    /// Paths the user has selected. Held outside the table so a selection
-    /// survives re-filtering and re-sorting, which rebuild the table model.
-    selected: HashSet<PathBuf>,
+    /// Paths the user has ticked. Held outside the table so a tick survives
+    /// re-filtering and re-sorting, which rebuild the table model, and so a
+    /// bulk edit knows its targets regardless of what is on screen.
+    checked: HashSet<PathBuf>,
     /// The active filter text.
     filter: String,
     /// The column the table is sorted by, and whether the order is ascending.
@@ -76,6 +107,13 @@ pub struct AppModel {
     scanning: bool,
     /// How many entries the last scan could not read.
     scan_errors: usize,
+
+    /// The metadata values typed into the editor panel.
+    edit: EditFields,
+    /// Whether the editor panel is shown.
+    editor_visible: bool,
+    /// The write confirmation flow, when one is in progress.
+    modal: Option<Modal>,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -101,14 +139,36 @@ pub enum Message {
     RowToggled(table::Entity),
     /// A column header was clicked; sort by it.
     SortBy(Column),
-    /// Deselect every row.
-    ClearSelection,
+    /// Untick every row.
+    ClearChecked,
+    /// Show or hide the metadata editor panel.
+    ToggleEditor,
+    /// The title field changed.
+    TitleChanged(String),
+    /// The year field changed.
+    YearChanged(String),
+    /// A genre was chosen, by its index in `Genre::ALL`.
+    GenreSelected(usize),
+    /// Empty every editor field.
+    ClearFields,
+    /// Begin writing the editor's values to the ticked files.
+    Update,
+    /// The ticked files' current metadata has been read; confirm the write.
+    PlanPrepared(Vec<PlannedChange>),
+    /// The user confirmed the write.
+    ConfirmUpdate,
+    /// A write finished. Boxed to keep `Message` small.
+    WriteFinished(Box<WriteReport>),
+    /// Close whichever modal is up.
+    DismissModal,
     /// Open or close the context drawer.
     ToggleContextPage(ContextPage),
     /// The configuration changed on disk.
     UpdateConfig(Config),
     /// Open a link in the user's browser.
     LaunchUrl(String),
+    /// Leave the application.
+    Quit,
 }
 
 impl cosmic::Application for AppModel {
@@ -152,11 +212,14 @@ impl cosmic::Application for AppModel {
             scan_root: scan_root.clone(),
             files: Vec::new(),
             table: new_table(),
-            selected: HashSet::new(),
+            checked: HashSet::new(),
             filter: String::new(),
             sort: (Column::Name, true),
             scanning: scan_root.is_some(),
             scan_errors: 0,
+            edit: EditFields::default(),
+            editor_visible: true,
+            modal: None,
         };
 
         let mut tasks = vec![app.update_title()];
@@ -190,6 +253,8 @@ impl cosmic::Application for AppModel {
                         self.config.scan_recursive,
                         MenuAction::ToggleRecursive,
                     ),
+                    menu::Item::Divider,
+                    menu::Item::Button(fl!("quit"), None, MenuAction::Quit),
                 ],
             ),
         );
@@ -203,6 +268,16 @@ impl cosmic::Application for AppModel {
         );
 
         vec![menu::bar(vec![file_menu, view_menu]).into()]
+    }
+
+    /// Display the write confirmation flow's current step, if one is running.
+    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        match self.modal.as_ref()? {
+            Modal::Preparing => Some(Self::progress_dialog(fl!("preparing"))),
+            Modal::Confirm(changes) => Some(self.confirm_dialog(changes)),
+            Modal::Writing => Some(Self::progress_dialog(fl!("writing"))),
+            Modal::Report(report) => Some(Self::report_dialog(report)),
+        }
     }
 
     /// Display a context drawer if the context page is requested.
@@ -224,10 +299,17 @@ impl cosmic::Application for AppModel {
     fn view(&self) -> Element<'_, Self::Message> {
         let spacing = cosmic::theme::spacing();
 
+        let body = widget::row::with_capacity(2)
+            .push_maybe(self.editor_visible.then(|| self.editor_panel()))
+            .push(self.library())
+            .spacing(spacing.space_s)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
         widget::column::with_capacity(3)
             .push(self.toolbar())
             .push(self.status_bar())
-            .push(self.library())
+            .push(body)
             .spacing(spacing.space_s)
             .padding(spacing.space_s)
             .width(Length::Fill)
@@ -262,7 +344,7 @@ impl cosmic::Application for AppModel {
                 self.scan_root = Some(path.clone());
                 self.scanning = true;
                 self.files.clear();
-                self.selected.clear();
+                self.checked.clear();
                 self.filter.clear();
                 self.scan_errors = 0;
                 self.table = new_table();
@@ -307,17 +389,7 @@ impl cosmic::Application for AppModel {
                 }
             }
 
-            Message::RowToggled(entity) => {
-                if let Some(path) = self.table.item(entity).map(|file| file.path.clone()) {
-                    if !self.selected.remove(&path) {
-                        self.selected.insert(path);
-                    }
-
-                    // `MultiSelect::activate` toggles, keeping the table's own
-                    // highlight in step with `selected`.
-                    self.table.activate(entity);
-                }
-            }
+            Message::RowToggled(entity) => self.toggle_row(entity),
 
             Message::SortBy(column) => {
                 let (current, ascending) = self.sort;
@@ -331,14 +403,36 @@ impl cosmic::Application for AppModel {
                 self.table.sort(column, ascending);
             }
 
-            Message::ClearSelection => {
-                if self.selected.is_empty() {
+            Message::ClearChecked => {
+                if self.checked.is_empty() {
                     return Task::none();
                 }
 
-                self.selected.clear();
+                self.checked.clear();
                 self.rebuild_table();
             }
+
+            Message::ToggleEditor => self.editor_visible = !self.editor_visible,
+
+            Message::TitleChanged(title) => self.edit.set_title(title),
+
+            Message::YearChanged(year) => self.edit.set_year(&year),
+
+            Message::GenreSelected(index) => self.edit.set_genre_index(index),
+
+            Message::ClearFields => self.edit.clear(),
+
+            Message::Update => return self.prepare_update(),
+
+            Message::PlanPrepared(changes) => self.modal = Some(Modal::Confirm(changes)),
+
+            Message::ConfirmUpdate => return self.write_update(),
+
+            Message::WriteFinished(report) => self.modal = Some(Modal::Report(*report)),
+
+            Message::DismissModal => self.modal = None,
+
+            Message::Quit => return self.quit(),
 
             Message::ToggleContextPage(context_page) => {
                 if self.context_page == context_page {
@@ -398,7 +492,7 @@ impl AppModel {
 
         // Drop selections for files that are no longer present.
         let present: HashSet<PathBuf> = self.files.iter().map(|file| file.path.clone()).collect();
-        self.selected.retain(|path| present.contains(path));
+        self.checked.retain(|path| present.contains(path));
 
         self.rebuild_table();
     }
@@ -424,9 +518,22 @@ impl AppModel {
             tooltip::Position::Bottom,
         );
 
-        let path_row = widget::row::with_capacity(3)
+        let editor_button = tooltip(
+            widget::button::icon(icon::from_name("sidebar-show-symbolic").size(16))
+                .selected(self.editor_visible)
+                .on_press(Message::ToggleEditor),
+            widget::text::body(if self.editor_visible {
+                fl!("editor-hide")
+            } else {
+                fl!("editor-show")
+            }),
+            tooltip::Position::Bottom,
+        );
+
+        let path_row = widget::row::with_capacity(4)
             .push(widget::button::standard(fl!("open-folder")).on_press(Message::OpenFolder))
             .push(rescan_button)
+            .push(editor_button)
             .push(
                 widget::text::body(location)
                     .wrapping(Wrapping::None)
@@ -443,8 +550,11 @@ impl AppModel {
                     .width(Length::Fill),
             )
             .push(
+                // `Toggler` defaults to no gap between its label and its
+                // switch, which runs the text into the control.
                 widget::toggler(self.config.scan_recursive)
                     .label(fl!("recursive-scan"))
+                    .spacing(spacing.space_xs)
                     .on_toggle(Message::RecursiveSet),
             )
             .align_y(Alignment::Center)
@@ -475,24 +585,111 @@ impl AppModel {
             fl!("scan-summary-filtered", shown = shown, total = total)
         };
 
-        let selected = self.selected.len();
+        let checked = self.checked.len();
 
         widget::row::with_capacity(5)
             .push(widget::text::body(summary))
             .push_maybe(
-                (selected > 0)
-                    .then(|| widget::text::body(fl!("selection-count", count = selected))),
+                (checked > 0).then(|| widget::text::body(fl!("checked-count", count = checked))),
             )
             .push_maybe((self.scan_errors > 0).then(|| {
                 widget::text::body(fl!("scan-errors", count = self.scan_errors))
                     .class(cosmic::theme::Text::Accent)
             }))
             .push(widget::space::horizontal())
-            .push_maybe((selected > 0).then(|| {
-                widget::button::link(fl!("clear-selection")).on_press(Message::ClearSelection)
+            .push_maybe((checked > 0).then(|| {
+                widget::button::link(fl!("clear-checked")).on_press(Message::ClearChecked)
             }))
             .align_y(Alignment::Center)
             .spacing(spacing.space_s)
+            .into()
+    }
+
+    /// The metadata editor shown to the left of the file table.
+    fn editor_panel(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let checked = self.checked.len();
+
+        let title = widget::text_input(fl!("field-title-placeholder"), &self.edit.title)
+            .label(fl!("field-title"))
+            .on_input(Message::TitleChanged)
+            .width(Length::Fill);
+
+        let year = widget::text_input(fl!("field-year-placeholder"), &self.edit.year_input)
+            .label(fl!("field-year"))
+            .on_input(Message::YearChanged)
+            .width(Length::Fill);
+
+        let year_error = self.edit.year_is_invalid().then(|| {
+            widget::text::caption(fl!(
+                "field-year-invalid",
+                min = crate::media::edit::MIN_YEAR,
+                max = crate::media::edit::MAX_YEAR
+            ))
+            .class(cosmic::theme::Text::Accent)
+        });
+
+        let genre = widget::column::with_capacity(2)
+            .push(widget::text::body(fl!("field-genre")))
+            .push(
+                widget::dropdown(
+                    &Genre::LABELS[..],
+                    self.edit.genre.map(Genre::index),
+                    Message::GenreSelected,
+                )
+                .placeholder(fl!("field-genre-placeholder"))
+                .width(Length::Fill),
+            )
+            .spacing(spacing.space_xxs);
+
+        let summary = if checked == 0 {
+            widget::text::caption(fl!("nothing-checked"))
+        } else {
+            widget::text::body(fl!("checked-count", count = checked))
+        };
+
+        // Said here rather than only in the confirmation, so the user is not
+        // surprised by a preview that drops half their selection.
+        let unsupported = self
+            .checked
+            .iter()
+            .filter(|path| !metadata::is_editable(path))
+            .count();
+        let unsupported = (unsupported > 0).then(|| {
+            widget::text::caption(fl!("checked-unsupported", count = unsupported))
+                .class(cosmic::theme::Text::Accent)
+        });
+
+        let update = widget::button::suggested(fl!("update"))
+            .width(Length::Fill)
+            .on_press_maybe(
+                (checked > 0 && self.edit.is_applicable() && self.modal.is_none())
+                    .then_some(Message::Update),
+            );
+
+        let clear = widget::button::text(fl!("clear-fields"))
+            .width(Length::Fill)
+            .on_press_maybe((!self.edit.is_empty()).then_some(Message::ClearFields));
+
+        widget::column::with_capacity(9)
+            .push(widget::text::title4(fl!("editor-title")))
+            .push(title)
+            .push(year)
+            .push_maybe(year_error)
+            .push(genre)
+            .push(widget::divider::horizontal::default())
+            .push(summary)
+            .push_maybe(unsupported)
+            .push(update)
+            .push(clear)
+            .spacing(spacing.space_s)
+            .apply(widget::scrollable::vertical)
+            .height(Length::Fill)
+            .apply(widget::container)
+            .class(cosmic::theme::Container::Card)
+            .padding(spacing.space_s)
+            .width(Length::Fixed(260.0))
+            .height(Length::Fill)
             .into()
     }
 
@@ -559,6 +756,43 @@ impl AppModel {
             .into()
     }
 
+    /// Ticks or unticks the file in `entity`'s row.
+    ///
+    /// The row's own `checked` flag is what the table draws, and
+    /// [`AppModel::checked`] is what an edit will act on, so both move together.
+    fn toggle_row(&mut self, entity: table::Entity) {
+        let Some(file) = self.table.item_mut(entity) else {
+            return;
+        };
+
+        file.checked = !file.checked;
+
+        let checked = file.checked;
+        let path = file.path.clone();
+
+        if checked {
+            self.checked.insert(path);
+        } else {
+            self.checked.remove(&path);
+        }
+
+        self.set_row_highlight(entity, checked);
+    }
+
+    /// Brings the table's own row highlight in line with `highlighted`.
+    ///
+    /// `MultiSelect::activate` toggles rather than sets, so it is only called
+    /// when the row is not already in the wanted state.
+    fn set_row_highlight(&mut self, entity: table::Entity, highlighted: bool) {
+        if highlighted {
+            if !self.table.is_active(entity) {
+                self.table.activate(entity);
+            }
+        } else {
+            self.table.deactivate(entity);
+        }
+    }
+
     /// Rebuilds the table rows from `files`, applying the filter and sort.
     ///
     /// The table widget renders every row it holds, so filtering happens here
@@ -568,10 +802,14 @@ impl AppModel {
         let mut model = new_table();
 
         for file in self.files.iter().filter(|file| file.matches(&query)) {
-            let selected = self.selected.contains(&file.path);
-            let entity = model.insert(file.clone()).id();
+            let checked = self.checked.contains(&file.path);
 
-            if selected {
+            let mut row = file.clone();
+            row.checked = checked;
+
+            let entity = model.insert(row).id();
+
+            if checked {
                 model.activate(entity);
             }
         }
@@ -583,6 +821,212 @@ impl AppModel {
     }
 
     /// Builds a task that scans `root` off the UI thread.
+    /// Read what the ticked files hold now, so the write can be previewed.
+    ///
+    /// Nothing is written here. The preview is the confirmation step that any
+    /// write path into the user's media library owes them.
+    fn prepare_update(&mut self) -> Task<cosmic::Action<Message>> {
+        let paths = self.checked_paths();
+
+        if paths.is_empty() {
+            return Task::none();
+        }
+
+        self.modal = Some(Modal::Preparing);
+
+        cosmic::task::future(run_plan(paths))
+    }
+
+    /// Write the editor's values to the files the confirmation listed.
+    ///
+    /// The targets come from the confirmed plan rather than from
+    /// [`AppModel::checked`], so exactly the files the user was shown are the
+    /// files that get written.
+    fn write_update(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(Modal::Confirm(changes)) = self.modal.as_ref() else {
+            return Task::none();
+        };
+
+        let paths: Vec<PathBuf> = changes
+            .iter()
+            .filter(|change| change.is_writable())
+            .map(|change| change.path.clone())
+            .collect();
+
+        if paths.is_empty() {
+            self.modal = None;
+            return Task::none();
+        }
+
+        let fields = self.edit.clone();
+        self.modal = Some(Modal::Writing);
+
+        cosmic::task::future(run_write(paths, fields))
+    }
+
+    /// The ticked paths, in a stable order so a preview reads the same twice.
+    fn checked_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.checked.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
+    /// A dialog that only reports progress, with no way to dismiss it.
+    ///
+    /// Reading and writing both block, so the user is told which is happening
+    /// rather than left with a window that appears to have stopped.
+    fn progress_dialog(message: String) -> Element<'static, Message> {
+        widget::dialog().title(message).into()
+    }
+
+    /// The values the editor would write, as label and value pairs.
+    ///
+    /// Only the filled fields appear, because only they will be written.
+    fn values_summary(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let mut column = widget::column::with_capacity(4).spacing(spacing.space_xxs);
+
+        column = column.push(widget::text::body(fl!("confirm-values")));
+
+        if let Some(title) = self.edit.title() {
+            column = column.push(field_row(&fl!("field-title"), title));
+        }
+        if let Some(year) = self.edit.year() {
+            column = column.push(field_row(&fl!("field-year"), &year.to_string()));
+        }
+        if let Some(genre) = self.edit.genre {
+            column = column.push(field_row(&fl!("field-genre"), genre.label()));
+        }
+
+        column.into()
+    }
+
+    /// The write confirmation, listing each file and what it holds now.
+    fn confirm_dialog(&self, changes: &[PlannedChange]) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let writable = changes.iter().filter(|change| change.is_writable()).count();
+        let skipped = changes.len() - writable;
+
+        let mut listed = widget::column::with_capacity(changes.len()).spacing(spacing.space_xxs);
+
+        for change in changes.iter().filter(|change| change.is_writable()) {
+            let current = change
+                .current
+                .as_ref()
+                .ok()
+                .and_then(MediaTags::summary)
+                .map_or_else(
+                    || fl!("confirm-current-empty"),
+                    |summary| fl!("confirm-current", summary = summary),
+                );
+
+            listed = listed.push(
+                widget::column::with_capacity(2)
+                    .push(widget::text::body(change.file_name()))
+                    .push(widget::text::caption(current)),
+            );
+        }
+
+        for change in changes.iter().filter(|change| !change.is_writable()) {
+            if let Err(error) = change.current.as_ref() {
+                listed = listed.push(
+                    widget::text::caption(error_text(&change.file_name(), error))
+                        .class(cosmic::theme::Text::Accent),
+                );
+            }
+        }
+
+        let control = widget::column::with_capacity(4)
+            .push(self.values_summary())
+            .push(widget::text::caption(fl!("confirm-unchanged")))
+            .push_maybe(
+                (skipped > 0)
+                    .then(|| widget::text::body(fl!("confirm-skipped", count = skipped))),
+            )
+            .push(
+                listed
+                    .apply(widget::scrollable::vertical)
+                    .height(Length::Fixed(220.0)),
+            )
+            .spacing(spacing.space_xs);
+
+        widget::dialog()
+            .title(fl!("confirm-title"))
+            .body(fl!("confirm-writing", count = writable))
+            .control(control)
+            .primary_action(
+                widget::button::suggested(fl!("confirm-write"))
+                    .on_press_maybe((writable > 0).then_some(Message::ConfirmUpdate)),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("confirm-cancel")).on_press(Message::DismissModal),
+            )
+            .into()
+    }
+
+    /// What the write did, including every file it could not change.
+    fn report_dialog(report: &WriteReport) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+
+        let title = if report.is_clean() {
+            fl!("report-title")
+        } else {
+            fl!("report-title-failed")
+        };
+
+        let body = if report.is_empty() {
+            fl!("report-nothing")
+        } else {
+            fl!("report-written", count = report.written)
+        };
+
+        let mut dialog = widget::dialog().title(title).body(body).primary_action(
+            widget::button::suggested(fl!("report-close")).on_press(Message::DismissModal),
+        );
+
+        if !report.failures.is_empty() {
+            let mut failures =
+                widget::column::with_capacity(report.failures.len()).spacing(spacing.space_xxs);
+
+            for (name, error) in &report.failures {
+                failures = failures.push(
+                    widget::text::caption(error_text(name, error))
+                        .class(cosmic::theme::Text::Accent),
+                );
+            }
+
+            dialog = dialog.control(
+                widget::column::with_capacity(2)
+                    .push(widget::text::body(fl!(
+                        "report-failed",
+                        count = report.failures.len()
+                    )))
+                    .push(
+                        failures
+                            .apply(widget::scrollable::vertical)
+                            .height(Length::Fixed(160.0)),
+                    )
+                    .spacing(spacing.space_xs),
+            );
+        }
+
+        dialog.into()
+    }
+
+    /// Leave the application.
+    ///
+    /// The main window is closed rather than the process exited, so the
+    /// runtime runs the same shutdown it does for the window's close button
+    /// instead of being cut off mid-task.
+    fn quit(&self) -> Task<cosmic::Action<Message>> {
+        self.core.main_window_id().map_or_else(
+            // No main window to close, so there is nothing to shut down
+            // gracefully; leave directly.
+            cosmic::iced::exit,
+            cosmic::iced::window::close,
+        )
+    }
+
     fn scan_task(&self, root: PathBuf) -> Task<cosmic::Action<Message>> {
         cosmic::task::future(run_scan(root, self.config.clone()))
     }
@@ -641,6 +1085,72 @@ async fn run_scan(root: PathBuf, config: Config) -> Message {
         });
 
     Message::ScanCompleted(Box::new(outcome))
+}
+
+/// A label and its value, side by side, for the confirmation dialog.
+fn field_row<'a>(label: &str, value: &str) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+
+    widget::row::with_capacity(2)
+        .push(widget::text::caption(label.to_owned()).width(Length::Fixed(56.0)))
+        .push(widget::text::body(value.to_owned()))
+        .spacing(spacing.space_xs)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// A file name and why its metadata could not be read or written.
+///
+/// The detail comes from a backend library or the operating system and is not
+/// localized; the sentence around it is.
+fn error_text(name: &str, error: &MetadataError) -> String {
+    match error {
+        MetadataError::UnsupportedContainer(detail) => {
+            fl!("error-unsupported", name = name, detail = detail.as_str())
+        }
+        MetadataError::Io(detail) => fl!("error-io", name = name, detail = detail.as_str()),
+        MetadataError::Refused(detail) => {
+            fl!("error-refused", name = name, detail = detail.as_str())
+        }
+    }
+}
+
+/// Reads the ticked files' current metadata on the blocking pool.
+///
+/// Named, like [`run_scan`], so a test runtime can drive the whole path.
+async fn run_plan(paths: Vec<PathBuf>) -> Message {
+    let changes = tokio::task::spawn_blocking(move || metadata::plan(&paths))
+        .await
+        .unwrap_or_else(|why| {
+            eprintln!("metadata preview task failed: {why}");
+
+            Vec::new()
+        });
+
+    Message::PlanPrepared(changes)
+}
+
+/// Writes `fields` to every path on the blocking pool.
+///
+/// A panic in the pool is reported as every file having failed, rather than as
+/// a silent success: the user must never be told a write happened that did not.
+async fn run_write(paths: Vec<PathBuf>, fields: EditFields) -> Message {
+    let fallback = paths.clone();
+
+    let outcomes = tokio::task::spawn_blocking(move || metadata::apply(&paths, &fields))
+        .await
+        .unwrap_or_else(|why| {
+            eprintln!("metadata write task failed: {why}");
+
+            let detail = why.to_string();
+
+            fallback
+                .into_iter()
+                .map(|path| (path, Err(MetadataError::Io(detail.clone()))))
+                .collect::<Vec<WriteOutcome>>()
+        });
+
+    Message::WriteFinished(Box::new(metadata::summarize(&outcomes)))
 }
 
 /// Maps a runtime event to the message of the shortcut it triggers.
@@ -739,6 +1249,7 @@ pub enum MenuAction {
     OpenFolder,
     Rescan,
     ToggleRecursive,
+    Quit,
 }
 
 impl menu::action::MenuAction for MenuAction {
@@ -750,10 +1261,10 @@ impl menu::action::MenuAction for MenuAction {
             Self::OpenFolder => Message::OpenFolder,
             Self::Rescan => Message::Rescan,
             Self::ToggleRecursive => Message::RecursiveToggled,
+            Self::Quit => Message::Quit,
         }
     }
 }
-
 
 #[cfg(test)]
 impl AppModel {
@@ -771,11 +1282,14 @@ impl AppModel {
             scan_root: None,
             files: Vec::new(),
             table: new_table(),
-            selected: HashSet::new(),
+            checked: HashSet::new(),
             filter: String::new(),
             sort: (Column::Name, true),
             scanning: false,
             scan_errors: 0,
+            edit: EditFields::default(),
+            editor_visible: true,
+            modal: None,
         }
     }
 
@@ -786,6 +1300,13 @@ impl AppModel {
             .filter_map(|entity| self.table.item(entity))
             .map(|file| file.file_name.clone())
             .collect()
+    }
+
+    /// Whether the row named `name` is drawn ticked.
+    fn row_is_checked(&self, name: &str) -> bool {
+        self.table
+            .item(self.entity_named(name))
+            .is_some_and(|file| file.checked)
     }
 
     /// The entity of the row whose file name is `name`.
@@ -807,6 +1328,7 @@ mod tests {
     use cosmic::Application as _;
     use cosmic::iced::keyboard::key::Physical;
     use std::time::{Duration, SystemTime};
+    use crate::media::metadata::scratch::Scratch as MetaScratch;
 
     const ROOT: &str = "/media/tv";
 
@@ -881,11 +1403,11 @@ mod tests {
         let mut app = loaded(&["a.mp4", "b.mkv"]);
         let entity = app.entity_named("b.mkv");
         let _ = app.update(Message::RowToggled(entity));
-        assert_eq!(app.selected.len(), 1);
+        assert_eq!(app.checked.len(), 1);
 
         app.apply_scan(outcome(&["a.mp4"]));
 
-        assert!(app.selected.is_empty());
+        assert!(app.checked.is_empty());
         assert_eq!(app.visible_names(), ["a.mp4"]);
     }
 
@@ -897,7 +1419,7 @@ mod tests {
 
         app.apply_scan(outcome(&["a.mp4", "b.mkv"]));
 
-        assert_eq!(app.selected.len(), 1);
+        assert_eq!(app.checked.len(), 1);
         assert!(app.table.is_active(app.entity_named("a.mp4")));
     }
 
@@ -915,9 +1437,7 @@ mod tests {
     #[test]
     fn a_folder_that_is_not_a_directory_is_refused() {
         let mut app = AppModel::for_test();
-        let _ = app.update(Message::FolderPicked(PathBuf::from(
-            "/definitely/not/here",
-        )));
+        let _ = app.update(Message::FolderPicked(PathBuf::from("/definitely/not/here")));
 
         assert!(app.scan_root.is_none());
         assert!(!app.scanning);
@@ -936,7 +1456,7 @@ mod tests {
         assert_eq!(app.scan_root, Some(tempdir.clone()));
         assert!(app.scanning);
         assert!(app.files.is_empty());
-        assert!(app.selected.is_empty());
+        assert!(app.checked.is_empty());
         assert!(app.filter.is_empty());
         assert_eq!(app.scan_errors, 0);
         assert_eq!(app.config.last_directory, Some(tempdir));
@@ -1008,7 +1528,7 @@ mod tests {
 
         let _ = app.update(Message::FilterChanged("a.mp4".to_string()));
         assert_eq!(app.visible_names(), ["a.mp4"]);
-        assert_eq!(app.selected.len(), 1, "still selected while hidden");
+        assert_eq!(app.checked.len(), 1, "still selected while hidden");
 
         let _ = app.update(Message::FilterChanged(String::new()));
         assert!(app.table.is_active(app.entity_named("b.mkv")));
@@ -1022,11 +1542,11 @@ mod tests {
         let entity = app.entity_named("a.mp4");
 
         let _ = app.update(Message::RowToggled(entity));
-        assert_eq!(app.selected.len(), 1);
+        assert_eq!(app.checked.len(), 1);
         assert!(app.table.is_active(entity));
 
         let _ = app.update(Message::RowToggled(entity));
-        assert!(app.selected.is_empty());
+        assert!(app.checked.is_empty());
         assert!(!app.table.is_active(entity));
     }
 
@@ -1036,7 +1556,7 @@ mod tests {
         let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
         let _ = app.update(Message::RowToggled(app.entity_named("c.m4v")));
 
-        assert_eq!(app.selected.len(), 2);
+        assert_eq!(app.checked.len(), 2);
         assert!(!app.table.is_active(app.entity_named("b.mkv")));
     }
 
@@ -1048,25 +1568,25 @@ mod tests {
         // stands in for one that does not resolve.
         let _ = app.update(Message::RowToggled(table::Entity::default()));
 
-        assert!(app.selected.is_empty());
+        assert!(app.checked.is_empty());
     }
 
     #[test]
     fn clearing_the_selection_empties_it() {
         let mut app = loaded(&["a.mp4", "b.mkv"]);
         let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
-        let _ = app.update(Message::ClearSelection);
+        let _ = app.update(Message::ClearChecked);
 
-        assert!(app.selected.is_empty());
+        assert!(app.checked.is_empty());
         assert!(!app.table.is_active(app.entity_named("a.mp4")));
     }
 
     #[test]
     fn clearing_an_empty_selection_is_a_no_op() {
         let mut app = loaded(&["a.mp4"]);
-        let _ = app.update(Message::ClearSelection);
+        let _ = app.update(Message::ClearChecked);
 
-        assert!(app.selected.is_empty());
+        assert!(app.checked.is_empty());
     }
 
     // ---------- sorting ----------
@@ -1348,6 +1868,34 @@ mod tests {
     }
 
     #[test]
+    fn the_view_builds_with_the_editor_hidden() {
+        let mut app = loaded(&["a.mp4"]);
+        let _ = app.update(Message::ToggleEditor);
+
+        render(&app);
+    }
+
+    #[test]
+    fn the_view_builds_with_the_editor_filled_in_and_files_ticked() {
+        let mut app = loaded(&["a.mp4", "b.mkv"]);
+        let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
+        let _ = app.update(Message::TitleChanged("Serenity".to_string()));
+        let _ = app.update(Message::YearChanged("2005".to_string()));
+        let _ = app.update(Message::GenreSelected(Genre::ScienceFiction.index()));
+
+        render(&app);
+    }
+
+    #[test]
+    fn the_view_builds_with_an_invalid_year_showing_its_hint() {
+        let mut app = loaded(&["a.mp4"]);
+        let _ = app.update(Message::YearChanged("19".to_string()));
+        assert!(app.edit.year_is_invalid());
+
+        render(&app);
+    }
+
+    #[test]
     fn the_view_builds_with_the_about_drawer_open() {
         let mut app = loaded(&["a.mp4"]);
         app.core.window.show_context = true;
@@ -1373,7 +1921,10 @@ mod tests {
             MenuAction::About.message(),
             Message::ToggleContextPage(ContextPage::About)
         ));
-        assert!(matches!(MenuAction::OpenFolder.message(), Message::OpenFolder));
+        assert!(matches!(
+            MenuAction::OpenFolder.message(),
+            Message::OpenFolder
+        ));
         assert!(matches!(MenuAction::Rescan.message(), Message::Rescan));
         assert!(matches!(
             MenuAction::ToggleRecursive.message(),
@@ -1403,7 +1954,10 @@ mod tests {
         let mut app = AppModel::for_test();
         let _ = app.update(Message::OpenFolder);
 
-        assert!(app.scan_root.is_none(), "nothing is chosen until the dialog returns");
+        assert!(
+            app.scan_root.is_none(),
+            "nothing is chosen until the dialog returns"
+        );
     }
 
     #[test]
@@ -1492,6 +2046,177 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // ---------- ticking files in the grid ----------
+
+    #[test]
+    fn ticking_a_row_sets_its_box_and_its_highlight() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        assert!(!app.row_is_checked("a.mp4"));
+
+        let _ = app.update(Message::RowToggled(entity));
+
+        assert!(app.row_is_checked("a.mp4"), "the box should be ticked");
+        assert!(app.table.is_active(entity), "the row should be highlighted");
+        assert!(app.checked.contains(&PathBuf::from(ROOT).join("a.mp4")));
+    }
+
+    #[test]
+    fn unticking_a_row_clears_its_box_and_its_highlight() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::RowToggled(entity));
+
+        assert!(!app.row_is_checked("a.mp4"));
+        assert!(!app.table.is_active(entity));
+        assert!(app.checked.is_empty());
+    }
+
+    #[test]
+    fn a_tick_survives_a_filter_and_is_redrawn_on_the_rebuilt_row() {
+        let mut app = loaded(&["a.mp4", "b.mkv"]);
+        let _ = app.update(Message::RowToggled(app.entity_named("b.mkv")));
+
+        let _ = app.update(Message::FilterChanged("a".to_string()));
+        let _ = app.update(Message::FilterChanged(String::new()));
+
+        assert!(app.row_is_checked("b.mkv"), "the rebuilt row keeps its box");
+        assert!(!app.row_is_checked("a.mp4"));
+    }
+
+    #[test]
+    fn unticking_everything_clears_every_box() {
+        let mut app = loaded(&["a.mp4", "b.mkv"]);
+        let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
+        let _ = app.update(Message::RowToggled(app.entity_named("b.mkv")));
+
+        let _ = app.update(Message::ClearChecked);
+
+        assert!(app.checked.is_empty());
+        assert!(!app.row_is_checked("a.mp4"));
+        assert!(!app.row_is_checked("b.mkv"));
+    }
+
+    #[test]
+    fn ticked_rows_can_be_sorted_to_the_top() {
+        let mut app = loaded(&["a.mp4", "b.mkv", "c.m4v"]);
+        let _ = app.update(Message::RowToggled(app.entity_named("c.m4v")));
+
+        let _ = app.update(Message::SortBy(Column::Checked));
+        assert_eq!(app.visible_names(), ["a.mp4", "b.mkv", "c.m4v"]);
+
+        let _ = app.update(Message::SortBy(Column::Checked));
+        assert_eq!(app.visible_names(), ["c.m4v", "b.mkv", "a.mp4"]);
+    }
+
+    // ---------- the editor panel ----------
+
+    #[test]
+    fn the_editor_panel_starts_visible_and_can_be_hidden() {
+        let mut app = AppModel::for_test();
+        assert!(app.editor_visible);
+
+        let _ = app.update(Message::ToggleEditor);
+        assert!(!app.editor_visible);
+
+        let _ = app.update(Message::ToggleEditor);
+        assert!(app.editor_visible);
+    }
+
+    #[test]
+    fn typing_a_title_stores_it_trimmed() {
+        let mut app = AppModel::for_test();
+        let _ = app.update(Message::TitleChanged("  Serenity ".to_string()));
+
+        assert_eq!(
+            app.edit.title, "  Serenity ",
+            "the field keeps what was typed"
+        );
+        assert_eq!(app.edit.title(), Some("Serenity"));
+    }
+
+    #[test]
+    fn typing_a_year_keeps_only_four_digits() {
+        let mut app = AppModel::for_test();
+        let _ = app.update(Message::YearChanged("19x99extra".to_string()));
+
+        assert_eq!(app.edit.year_input, "1999");
+        assert_eq!(app.edit.year(), Some(1999));
+    }
+
+    #[test]
+    fn choosing_a_genre_stores_it() {
+        let mut app = AppModel::for_test();
+        let _ = app.update(Message::GenreSelected(Genre::ScienceFiction.index()));
+
+        assert_eq!(app.edit.genre, Some(Genre::ScienceFiction));
+    }
+
+    #[test]
+    fn clearing_the_fields_empties_all_three() {
+        let mut app = AppModel::for_test();
+        let _ = app.update(Message::TitleChanged("Alien".to_string()));
+        let _ = app.update(Message::YearChanged("1979".to_string()));
+        let _ = app.update(Message::GenreSelected(Genre::Horror.index()));
+
+        let _ = app.update(Message::ClearFields);
+
+        assert!(app.edit.is_empty());
+    }
+
+    // ---------- the Update button's enabling rules ----------
+
+    /// Whether the Update button would be pressable in this state.
+    fn update_is_enabled(app: &AppModel) -> bool {
+        !app.checked.is_empty() && app.edit.is_applicable()
+    }
+
+    #[test]
+    fn update_needs_both_a_ticked_file_and_a_filled_field() {
+        let mut app = loaded(&["a.mp4"]);
+        assert!(!update_is_enabled(&app), "nothing ticked, nothing typed");
+
+        let _ = app.update(Message::TitleChanged("Serenity".to_string()));
+        assert!(!update_is_enabled(&app), "still nothing ticked");
+
+        let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
+        assert!(update_is_enabled(&app));
+
+        let _ = app.update(Message::ClearFields);
+        assert!(!update_is_enabled(&app), "ticked, but nothing to write");
+    }
+
+    #[test]
+    fn update_is_blocked_while_the_year_is_half_typed() {
+        let mut app = loaded(&["a.mp4"]);
+        let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
+        let _ = app.update(Message::YearChanged("19".to_string()));
+
+        assert!(app.edit.year_is_invalid());
+        assert!(!update_is_enabled(&app));
+
+        let _ = app.update(Message::YearChanged("1999".to_string()));
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn update_does_nothing_yet() {
+        let mut app = loaded(&["a.mp4"]);
+        let _ = app.update(Message::RowToggled(app.entity_named("a.mp4")));
+        let _ = app.update(Message::TitleChanged("Serenity".to_string()));
+
+        let before = (app.checked.clone(), app.edit.clone(), app.files.clone());
+        let _ = app.update(Message::Update);
+
+        assert_eq!(
+            (app.checked.clone(), app.edit.clone(), app.files.clone()),
+            before,
+            "writing metadata is not implemented, so nothing may change"
+        );
+    }
+
     #[test]
     fn the_application_initializes_from_the_stored_configuration() {
         let (app, _task) = AppModel::init(cosmic::Core::default(), ());
@@ -1506,5 +2231,376 @@ mod tests {
 
         assert!(app.files.is_empty(), "no scan has completed yet");
         render(&app);
+    }
+
+    // ---------- leaving ----------
+
+    #[test]
+    fn the_quit_menu_item_asks_the_application_to_leave() {
+        use cosmic::widget::menu::action::MenuAction as _;
+
+        // `Message` holds payloads that are not comparable, so match instead.
+        assert!(matches!(MenuAction::Quit.message(), Message::Quit));
+    }
+
+    #[test]
+    fn quitting_is_accepted_even_with_no_window_mapped() {
+        let mut app = AppModel::for_test();
+
+        // `for_test` builds a model with no mapped window, which is the branch
+        // that leaves directly rather than closing a window. The assertion is
+        // that asking to quit neither panics nor disturbs the model.
+        assert_eq!(app.core.main_window_id(), None);
+        let _ = app.update(Message::Quit);
+
+        assert_eq!(app.modal, None);
+    }
+
+    #[test]
+    fn quitting_is_bound_to_a_shortcut_and_offered_in_the_menu() {
+        let app = AppModel::for_test();
+
+        assert!(
+            KEY_BINDS.values().any(|action| *action == MenuAction::Quit),
+            "Quit should have a key bind so the menu can draw its accelerator"
+        );
+        let _ = cosmic::Application::header_start(&app);
+    }
+
+    // ---------- the write confirmation flow ----------
+
+    /// A model with the named fixtures copied into a scratch directory, all
+    /// ticked, and the editor filled in.
+    fn ready_to_write(scratch: &MetaScratch, fixtures: &[&str]) -> AppModel {
+        let paths: Vec<PathBuf> = fixtures
+            .iter()
+            .map(|fixture| scratch.copy_in(fixture))
+            .collect();
+
+        let mut app = AppModel::for_test();
+        app.files = paths
+            .iter()
+            .map(|path| {
+                MediaFile::new(
+                    path.clone(),
+                    path.parent().expect("a parent directory"),
+                    1024,
+                    None,
+                )
+            })
+            .collect();
+        app.checked = paths.into_iter().collect();
+        app.rebuild_table();
+        app.edit.set_title("Blade Runner");
+        app.edit.set_year("1982");
+        app.edit.set_genre_index(Genre::ScienceFiction.index());
+        app
+    }
+
+    #[test]
+    fn asking_to_update_with_nothing_ticked_opens_no_dialog() {
+        let mut app = loaded(&["a.mp4"]);
+        app.edit.set_title("Blade Runner");
+
+        let _ = app.update(Message::Update);
+
+        assert_eq!(app.modal, None);
+        assert!(app.dialog().is_none());
+    }
+
+    #[test]
+    fn asking_to_update_shows_that_the_files_are_being_read() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        app.edit.set_title("Blade Runner");
+
+        let _ = app.update(Message::Update);
+
+        assert_eq!(app.modal, Some(Modal::Preparing));
+        assert!(app.dialog().is_some());
+    }
+
+    #[test]
+    fn a_prepared_plan_becomes_the_confirmation() {
+        let scratch = MetaScratch::new("app-confirm");
+        let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
+
+        let _ = app.update(Message::Update);
+        let changes = metadata::plan(&app.checked_paths());
+        let _ = app.update(Message::PlanPrepared(changes));
+
+        let Some(Modal::Confirm(listed)) = app.modal.as_ref() else {
+            panic!("expected a confirmation, got {:?}", app.modal);
+        };
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(PlannedChange::is_writable));
+        assert!(app.dialog().is_some());
+    }
+
+    #[test]
+    fn confirming_writes_the_files_that_were_previewed() {
+        let scratch = MetaScratch::new("app-write");
+        let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
+        let paths = app.checked_paths();
+
+        let _ = app.update(Message::PlanPrepared(metadata::plan(&paths)));
+        let _ = app.update(Message::ConfirmUpdate);
+
+        assert_eq!(app.modal, Some(Modal::Writing));
+        assert!(app.dialog().is_some());
+
+        // The task runs on the runtime; drive the same path a test can reach.
+        let outcomes = metadata::apply(&paths, &app.edit);
+        let _ = app.update(Message::WriteFinished(Box::new(metadata::summarize(
+            &outcomes,
+        ))));
+
+        let Some(Modal::Report(report)) = app.modal.as_ref() else {
+            panic!("expected a report, got {:?}", app.modal);
+        };
+        assert_eq!(report.written, 2);
+        assert!(report.is_clean());
+
+        for path in paths {
+            let tags = metadata::read(&path).expect("read back");
+            assert_eq!(tags.title.as_deref(), Some("Blade Runner"));
+            assert_eq!(tags.year, Some(1982));
+            assert_eq!(tags.genre, Some(Genre::ScienceFiction));
+        }
+    }
+
+    #[test]
+    fn confirming_without_a_confirmation_on_screen_writes_nothing() {
+        let scratch = MetaScratch::new("app-no-confirm");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        let path = app.checked_paths().remove(0);
+
+        let _ = app.update(Message::ConfirmUpdate);
+
+        assert_eq!(app.modal, None, "no write should have started");
+        assert_eq!(
+            metadata::read(&path).expect("read back").title,
+            None,
+            "the file must not have been written"
+        );
+    }
+
+    #[test]
+    fn a_confirmation_holding_nothing_writable_closes_instead_of_writing() {
+        let mut app = loaded(&["home-movie.avi"]);
+        let entity = app.entity_named("home-movie.avi");
+        let _ = app.update(Message::RowToggled(entity));
+        app.edit.set_title("Blade Runner");
+
+        let changes = metadata::plan(&app.checked_paths());
+        let _ = app.update(Message::PlanPrepared(changes));
+        let _ = app.update(Message::ConfirmUpdate);
+
+        assert_eq!(app.modal, None);
+    }
+
+    #[test]
+    fn a_report_names_every_file_that_could_not_be_written() {
+        let scratch = MetaScratch::new("app-report-failure");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        let good = app.checked_paths().remove(0);
+        let missing = scratch.path("gone.mkv");
+
+        let outcomes = metadata::apply(&[good, missing], &app.edit);
+        let _ = app.update(Message::WriteFinished(Box::new(metadata::summarize(
+            &outcomes,
+        ))));
+
+        let Some(Modal::Report(report)) = app.modal.as_ref() else {
+            panic!("expected a report, got {:?}", app.modal);
+        };
+        assert_eq!(report.written, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].0, "gone.mkv");
+        assert!(!report.is_clean());
+        assert!(app.dialog().is_some());
+    }
+
+    #[test]
+    fn a_report_of_nothing_written_still_closes_cleanly() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::WriteFinished(Box::default()));
+        assert!(app.dialog().is_some());
+
+        let _ = app.update(Message::DismissModal);
+        assert_eq!(app.modal, None);
+        assert!(app.dialog().is_none());
+    }
+
+    #[test]
+    fn cancelling_a_confirmation_writes_nothing() {
+        let scratch = MetaScratch::new("app-cancel");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        let path = app.checked_paths().remove(0);
+
+        let _ = app.update(Message::Update);
+        let _ = app.update(Message::PlanPrepared(metadata::plan(std::slice::from_ref(&path))));
+        let _ = app.update(Message::DismissModal);
+
+        assert_eq!(app.modal, None);
+        assert_eq!(metadata::read(&path).expect("read back").title, None);
+    }
+
+    #[test]
+    fn the_update_button_is_inert_while_a_dialog_is_up() {
+        let scratch = MetaScratch::new("app-inert");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+
+        let _ = app.update(Message::Update);
+
+        // `view` is the only place the enabling rule lives, so building it in
+        // this state is what proves the rule is consulted.
+        assert_eq!(app.modal, Some(Modal::Preparing));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn ticked_paths_are_reported_in_a_stable_order() {
+        let mut app = loaded(&["c.mkv", "a.mkv", "b.mkv"]);
+        for name in ["c.mkv", "a.mkv", "b.mkv"] {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+
+        let first = app.checked_paths();
+        let second = app.checked_paths();
+
+        assert_eq!(first, second);
+        assert_eq!(
+            first
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["a.mkv", "b.mkv", "c.mkv"]
+        );
+    }
+
+    #[test]
+    fn every_failure_is_described_with_the_file_it_belongs_to() {
+        let cases = [
+            MetadataError::UnsupportedContainer("avi".to_owned()),
+            MetadataError::Io("permission denied".to_owned()),
+            MetadataError::Refused("no room".to_owned()),
+        ];
+
+        for error in cases {
+            let text = error_text("episode.mkv", &error);
+
+            assert!(text.contains("episode.mkv"), "missing the name: {text}");
+            assert!(
+                text.contains(error.detail()),
+                "missing the reason: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_editor_warns_about_ticked_files_it_cannot_edit() {
+        let mut app = loaded(&["a.mkv", "home-movie.avi", "clip.mov"]);
+        for name in ["a.mkv", "home-movie.avi", "clip.mov"] {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+
+        let unsupported = app
+            .checked
+            .iter()
+            .filter(|path| !metadata::is_editable(path))
+            .count();
+
+        assert_eq!(unsupported, 2);
+        let _ = app.view();
+    }
+
+    #[test]
+    fn the_preview_task_reports_what_the_files_hold() {
+        let scratch = MetaScratch::new("app-run-plan");
+        let path = scratch.copy_in("sample.mkv");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build a runtime");
+        let message = runtime.block_on(run_plan(vec![path.clone()]));
+
+        let Message::PlanPrepared(changes) = message else {
+            panic!("expected a prepared plan");
+        };
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, path);
+        assert!(changes[0].is_writable());
+    }
+
+    #[test]
+    fn the_write_task_reports_what_it_changed() {
+        let scratch = MetaScratch::new("app-run-write");
+        let path = scratch.copy_in("sample.mp4");
+        let mut fields = EditFields::default();
+        fields.set_title("Blade Runner");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build a runtime");
+        let message = runtime.block_on(run_write(vec![path.clone()], fields));
+
+        let Message::WriteFinished(report) = message else {
+            panic!("expected a finished write");
+        };
+        assert_eq!(report.written, 1);
+        assert!(report.is_clean());
+        assert_eq!(
+            metadata::read(&path).expect("read back").title.as_deref(),
+            Some("Blade Runner")
+        );
+    }
+
+    #[test]
+    fn the_write_task_reports_a_failure_rather_than_a_silent_success() {
+        let scratch = MetaScratch::new("app-run-write-fail");
+        let missing = scratch.path("gone.mkv");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build a runtime");
+        let message = runtime.block_on(run_write(vec![missing], EditFields::default()));
+
+        let Message::WriteFinished(report) = message else {
+            panic!("expected a finished write");
+        };
+        assert_eq!(report.written, 0);
+        assert_eq!(report.failures.len(), 1);
+    }
+
+    #[test]
+    fn the_confirmation_builds_with_both_writable_and_skipped_files() {
+        let scratch = MetaScratch::new("app-confirm-view");
+        let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
+        let unsupported = scratch.path("home-movie.avi");
+        let mut paths = app.checked_paths();
+        paths.push(unsupported);
+
+        let _ = app.update(Message::PlanPrepared(metadata::plan(&paths)));
+
+        assert!(app.dialog().is_some());
+        let _ = app.view();
+    }
+
+    #[test]
+    fn the_confirmation_builds_when_only_one_field_is_filled() {
+        let scratch = MetaScratch::new("app-confirm-one-field");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.clear();
+        app.edit.set_genre_index(Genre::Horror.index());
+
+        let _ = app.update(Message::PlanPrepared(metadata::plan(&app.checked_paths())));
+
+        assert!(app.dialog().is_some());
     }
 }

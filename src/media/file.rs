@@ -31,6 +31,12 @@ pub struct MediaFile {
     pub size: u64,
     /// Last modification time, when the platform reports one.
     pub modified: Option<SystemTime>,
+    /// Whether the user has ticked this row for editing.
+    ///
+    /// The authoritative set of ticked files lives in the application model;
+    /// this mirrors it so the table widget, which only sees the row, can draw
+    /// the right checkbox.
+    pub checked: bool,
 
     /// Pre-rendered size, e.g. `1.4 GiB`.
     size_display: String,
@@ -84,6 +90,7 @@ impl MediaFile {
             relative_dir,
             size,
             modified,
+            checked: false,
         }
     }
 
@@ -108,6 +115,8 @@ impl MediaFile {
 /// The sortable columns of the file table.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Column {
+    /// The tick box deciding whether a file is edited.
+    Checked,
     #[default]
     Name,
     Location,
@@ -118,7 +127,8 @@ pub enum Column {
 
 impl Column {
     /// Every column, in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Checked,
         Self::Name,
         Self::Location,
         Self::Kind,
@@ -130,6 +140,9 @@ impl Column {
 impl std::fmt::Display for Column {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match self {
+            // The tick column's meaning is carried by the boxes themselves; a
+            // heading would only crowd them.
+            Self::Checked => String::new(),
             Self::Name => crate::fl!("column-name"),
             Self::Location => crate::fl!("column-location"),
             Self::Kind => crate::fl!("column-kind"),
@@ -144,6 +157,7 @@ impl std::fmt::Display for Column {
 impl ItemCategory for Column {
     fn width(&self) -> Length {
         match self {
+            Self::Checked => Length::Fixed(28.0),
             Self::Name => Length::FillPortion(6),
             Self::Location => Length::FillPortion(4),
             Self::Kind => Length::FillPortion(1),
@@ -156,6 +170,15 @@ impl ItemCategory for Column {
 impl ItemInterface<Column> for MediaFile {
     fn get_icon(&self, category: Column) -> Option<Icon> {
         match category {
+            Column::Checked => {
+                let name = if self.checked {
+                    "checkbox-checked-symbolic"
+                } else {
+                    "checkbox-symbolic"
+                };
+
+                Some(icon::from_name(name).size(16).icon())
+            }
             Column::Name => Some(icon::from_name("video-x-generic-symbolic").size(16).icon()),
             _ => None,
         }
@@ -163,6 +186,7 @@ impl ItemInterface<Column> for MediaFile {
 
     fn get_text(&self, category: Column) -> Cow<'static, str> {
         match category {
+            Column::Checked => Cow::Borrowed(""),
             Column::Name => Cow::Owned(self.file_name.clone()),
             Column::Location => Cow::Owned(self.location_display().to_string()),
             Column::Kind => Cow::Owned(self.extension.to_uppercase()),
@@ -173,6 +197,12 @@ impl ItemInterface<Column> for MediaFile {
 
     fn compare(&self, other: &Self, category: Column) -> Ordering {
         match category {
+            // Ascending puts unticked first, so one more click gathers every
+            // ticked file at the top.
+            Column::Checked => self
+                .checked
+                .cmp(&other.checked)
+                .then_with(|| self.sort_key.cmp(&other.sort_key)),
             Column::Name => self.sort_key.cmp(&other.sort_key),
             Column::Location => self
                 .relative_dir
@@ -319,17 +349,63 @@ mod tests {
         let file = MediaFile::new(root.join("ep1.mkv"), root, 1, None);
 
         assert!(file.get_icon(Column::Name).is_some());
-        for column in [Column::Location, Column::Kind, Column::Size, Column::Modified] {
+        for column in [
+            Column::Location,
+            Column::Kind,
+            Column::Size,
+            Column::Modified,
+        ] {
             assert!(file.get_icon(column).is_none());
         }
     }
 
     #[test]
-    fn every_column_has_a_heading_and_a_non_zero_width() {
+    fn every_column_has_a_non_zero_width() {
         for column in Column::ALL {
-            assert!(!column.to_string().is_empty());
-            assert_ne!(column.width(), Length::FillPortion(0));
+            assert_ne!(column.width(), Length::FillPortion(0), "{column:?}");
+            assert_ne!(column.width(), Length::Fixed(0.0), "{column:?}");
         }
+    }
+
+    #[test]
+    fn every_column_but_the_tick_box_has_a_heading() {
+        for column in Column::ALL {
+            if column == Column::Checked {
+                assert!(
+                    column.to_string().is_empty(),
+                    "the tick column is labelled by its boxes"
+                );
+            } else {
+                assert!(!column.to_string().is_empty(), "{column:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tick_column_shows_a_box_reflecting_the_row() {
+        let root = Path::new("/media/tv");
+        let mut file = MediaFile::new(root.join("ep1.mkv"), root, 1, None);
+
+        assert!(!file.checked, "rows start unticked");
+        assert!(file.get_icon(Column::Checked).is_some());
+        assert_eq!(file.get_text(Column::Checked), "");
+
+        file.checked = true;
+        assert!(file.get_icon(Column::Checked).is_some());
+    }
+
+    #[test]
+    fn the_tick_column_sorts_unticked_first_then_by_name() {
+        let root = Path::new("/media/tv");
+        let mut ticked = MediaFile::new(root.join("z.mkv"), root, 1, None);
+        ticked.checked = true;
+        let unticked = MediaFile::new(root.join("a.mkv"), root, 1, None);
+
+        assert_eq!(unticked.compare(&ticked, Column::Checked), Ordering::Less);
+
+        let mut other = MediaFile::new(root.join("b.mkv"), root, 1, None);
+        other.checked = true;
+        assert_eq!(other.compare(&ticked, Column::Checked), Ordering::Less);
     }
 
     #[test]

@@ -16,7 +16,9 @@ open-folder = Open Folder…
 rescan = Rescan
 recursive-scan = Include subfolders
 search-placeholder = Filter by name or folder
-clear-selection = Clear selection
+clear-checked = Uncheck all
+editor-show = Show metadata editor
+editor-hide = Hide metadata editor
 
 ## Columns
 
@@ -41,13 +43,75 @@ scan-summary =
        *[other] { $total } video files
     }
 scan-summary-filtered = { $shown } of { $total } video files
-selection-count =
+checked-count =
     { $count ->
-        [one] 1 selected
-       *[other] { $count } selected
+        [one] 1 file checked
+       *[other] { $count } files checked
     }
 scan-errors =
     { $count ->
         [one] 1 entry could not be read
        *[other] { $count } entries could not be read
     }
+
+## Metadata editor
+
+editor-title = Metadata
+field-title = Title
+field-title-placeholder = Title as it should appear
+field-year = Year
+field-year-placeholder = e.g. 1999
+field-year-invalid = Enter a year between { $min } and { $max }
+field-genre = Genre
+field-genre-placeholder = Choose a genre
+update = Update
+clear-fields = Clear fields
+nothing-checked = Tick the files in the list that you want to edit.
+
+## Writing metadata
+
+confirm-title = Write metadata to these files?
+confirm-writing =
+    { $count ->
+        [one] 1 file will be changed.
+       *[other] { $count } files will be changed.
+    }
+confirm-values = Values to write
+confirm-unchanged = Fields left blank keep whatever the file already holds.
+confirm-current = now: { $summary }
+confirm-current-empty = now: no metadata
+confirm-skipped =
+    { $count ->
+        [one] 1 ticked file will be skipped
+       *[other] { $count } ticked files will be skipped
+    }
+confirm-write = Write
+confirm-cancel = Cancel
+preparing = Reading current metadata…
+writing = Writing metadata…
+report-title = Metadata written
+report-title-failed = Metadata partly written
+report-written =
+    { $count ->
+        [one] 1 file updated
+       *[other] { $count } files updated
+    }
+report-failed =
+    { $count ->
+        [one] 1 file could not be written
+       *[other] { $count } files could not be written
+    }
+report-nothing = No file needed changing.
+report-close = Close
+error-unsupported = { $name }: not a container this application can edit ({ $detail })
+error-io = { $name }: { $detail }
+error-refused = { $name }: refused — { $detail }
+checked-unsupported =
+    { $count ->
+        [one] 1 checked file is not an MP4 or Matroska file and will be skipped
+       *[other] { $count } checked files are not MP4 or Matroska files and will be skipped
+    }
+
+## Application
+
+quit = Quit

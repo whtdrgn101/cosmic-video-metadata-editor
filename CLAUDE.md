@@ -15,8 +15,12 @@ reference for the domain model and naming conventions) was too slow and too
 heavy. Prefer a native solution over shelling out or pulling in a large
 dependency.
 
-**Current state:** folder selection and file discovery work. Metadata reading
-and writing are not implemented. Do not claim otherwise in docs or commits.
+**Current state:** folder selection, file discovery, ticking files in the grid,
+the metadata editor panel (title, year, genre), and **writing** title, year and
+genre to MP4/M4V and MKV/WebM files all work, behind a confirmation that shows
+what each file holds now. Reading tags back is implemented and is what the
+preview is built from. Not implemented: season/episode/collection fields, file
+renaming, a settings page. Do not claim otherwise in docs or commits.
 
 ## Commands
 
@@ -75,6 +79,15 @@ Three things make this app testable despite being a GUI:
 What is deliberately left uncovered, and why:
 
 - `main.rs` — the process entry point; nothing to assert.
+- `media/mp4.rs`, the `None` arms of `primary_tag()` and `primary_tag_mut()` —
+  `lofty` hands back an `Ilst` tag for every valid MP4, including one muxed with
+  no metadata boxes at all (`fixtures/bare.mp4` proves it). The arms stay
+  because the alternative is an `unwrap`, and a future `lofty` could change.
+- `media/mkv.rs`, the final `Err(error)` arm of `plan()` — reached only by a
+  file that passes `fastmkv::open` and is then refused for a reason other than
+  needing a reseat. Not worth hand-building a container for.
+- `media/metadata.rs`, the exhausted-name arm of `temp_path` — needs 65 535
+  staging files to already exist beside one video.
 - `open_folder_task` — its body awaits the XDG portal, which would put a real
   dialog on screen. The decision logic that surrounds it is covered through
   `Message::FolderPicked` / `Message::FolderDismissed`.
@@ -85,7 +98,10 @@ What is deliberately left uncovered, and why:
   `ContextPage` has a single variant. It becomes live with the second context
   page; leave it.
 
-When adding a message, add a test for it in the same change. `run_scan` is a
+When adding a message, add a test for it in the same change. The editor's
+enabling rules are pinned by `update_needs_both_a_ticked_file_and_a_filled_field`
+and `update_is_blocked_while_the_year_is_half_typed`; keep those honest as
+`Update` grows a real implementation. `run_scan` is a
 named `async fn` rather than an inline block precisely so a test runtime can
 drive it (`tokio::runtime::Builder::new_current_thread`); keep new async work
 shaped that way.
@@ -107,6 +123,8 @@ src/
     mod.rs           re-exports
     file.rs          MediaFile, the Column enum, table trait impls, formatting
     scanner.rs       blocking directory walk
+    genre.rs         the Genre vocabulary
+    edit.rs          EditFields: the editor's values and their validity rules
 i18n/en/video_metadata_editor.ftl   every user-facing string
 resources/           desktop entry, appstream metadata, app icon
 build.rs             expands the desktop entry and metainfo from the .ftl via xdgen
@@ -123,7 +141,10 @@ not of the window.
 - **No user-facing string literals in Rust.** Add a message to
   `i18n/en/video_metadata_editor.ftl` and use `fl!("message-id")`. `fl!` resolves
   at compile time, so a missing id is a build error. Diagnostics printed to
-  stderr are not user-facing and stay as plain English.
+  stderr are not user-facing and stay as plain English. Two things are data
+  rather than interface and stay untranslated: file extensions, and the genre
+  names in `media/genre.rs`, which are written into files and read back by media
+  servers.
 - **Doc comments on every item**, including private ones. Say *why*, not what the
   code already says.
 - **No `unwrap`/`expect`/`panic!` outside tests.** Filesystem and dialog errors
@@ -152,6 +173,9 @@ These cost time to rediscover:
   what bulk metadata edits will need.
 - `table::Model::sort(category, ascending)` returns early if the model is already
   sorted that way, so pass the *new* direction when toggling a column.
+- Quitting closes the main window (`iced::window::close`) rather than calling
+  `iced::exit` outright, so the runtime performs its usual shutdown. `exit` is
+  only the fallback for when no window is mapped, which is the case under test.
 - Keyboard shortcuts are not wired up by the menu bar. `KEY_BINDS` is consulted
   both by `menu::items` (to draw the accelerator) and by an
   `iced::event::listen_with` subscription (to act on it). That subscription only
@@ -160,16 +184,116 @@ These cost time to rediscover:
 - `cosmic_config` writes each field as a separate RON file, so any new `Config`
   field needs `Serialize`/`Deserialize` and an entry in the manual `Default` impl.
   Bump `#[version = N]` on a breaking shape change.
+- `widget::toggler` ships with `spacing` of **0.0**, which runs its label into
+  its switch. Always set `.spacing(...)`. Watch for the same default on other
+  widgets that pair a label with a control.
+- The table widget has no checkbox cell. The tick boxes in the grid are the
+  `Column::Checked` column's *icon*, chosen from `MediaFile::checked`, because
+  `ItemInterface::get_icon` only sees the row and never the model's selection
+  state. That means `MediaFile::checked` must be kept in step with
+  `AppModel::checked` — `toggle_row` does it for one row, `rebuild_table` for all
+  of them. Clicking anywhere in the row toggles the box; there is no separate
+  hit target.
 - The XDG portal folder dialog returns a `Url`; convert with `to_file_path()` and
   handle the error case — a portal can hand back a non-local URI.
 
 ## When adding metadata editing
 
-- Keep container-format work behind a trait in `src/media/`, one module per
-  container (mirroring `mkv_editor` / `mp4_editor` in the Python prototype), so
-  the UI never learns what a container is.
-- MKV editing in the prototype shelled out to `mkvpropedit`. Prefer a Rust crate;
-  if an external tool is unavoidable, make it a documented runtime requirement,
-  detect it at startup, and degrade gracefully instead of failing at write time.
-- Writes are destructive to the author's media library. Any write path needs a
-  confirmation step and an accurate preview of what will change.
+This is **done** for title, year and genre. The shape to keep:
+
+- `media/metadata.rs` holds the `ContainerIo` trait, the extension dispatch
+  (`backend_for`), and the staging helpers. `media/mkv.rs` and `media/mp4.rs`
+  are one backend each. The UI never learns what a container is: `app.rs` calls
+  `metadata::plan` and `metadata::apply` and nothing else.
+- **A new container is a new module plus one arm in `backend_for`.** Nothing in
+  `app.rs` should need touching.
+- **Every write is staged.** `replace_via_temp` copies the file to a sibling,
+  edits the copy, and renames it over the original; `build_via_temp` is the same
+  for a backend that rebuilds rather than patches. The staging file is a
+  *sibling* so the rename stays on one filesystem and is atomic. Never write to
+  the user's file directly, however safe a library claims to be.
+- **Writing is confirmed, never immediate.** `Message::Update` only reads: it
+  produces a `Vec<PlannedChange>` holding what each ticked file currently
+  carries, and that becomes `Modal::Confirm`. `Message::ConfirmUpdate` writes
+  the paths *out of the confirmed plan*, not out of `AppModel::checked`, so the
+  files written are exactly the files the user was shown.
+- **Only filled fields are written.** A blank title leaves the existing title
+  alone. That is what makes a bulk edit over a season useful, and
+  `a_blank_field_leaves_what_the_file_already_holds` pins it in both backends.
+- One file failing never stops the rest; `metadata::apply` reports each outcome
+  and `summarize` turns them into the report dialog.
+- Genres that are not in `Genre` are kept in `MediaTags::unknown_genre` so a
+  preview shows the user what is really there rather than claiming no genre.
+
+### Backends in use
+
+`lofty` for MP4/M4V, `fastmkv` for MKV/WebM. Both were verified against real
+containers before being adopted, not chosen from documentation.
+
+Two things cost time to find and are easy to regress:
+
+- **`lofty` must not parse properties.** `ParseOptions::new().read_properties(false)`
+  is required: `lofty` is an audio library and its MP4 property reader fails
+  with "file contains no audio tracks" on a video-only file, which a legitimate
+  rip can be. `fixtures/silent.mp4` and the test
+  `a_video_only_file_can_still_be_tagged` exist to keep this switched off.
+- **`lofty` maps no `Year` key for MP4.** Its `ilst` table only has
+  `\u{a9}day => RecordingDate`, so `ItemKey::Year` can be neither written nor
+  read in an MP4. Do not add it back as a fallback; it is unreachable.
+
+**`fastmkv` is pinned to an exact revision** in `Cargo.toml`, and must stay
+pinned: it is unpublished on crates.io and its README says plainly that the API
+will change. Before moving the pin, re-run `just test` — the MKV tests exercise
+tag patching, the reseat rebuild, and the refusal path, so they will catch a
+behaviour change rather than only a compile error.
+
+`fastmkv`'s design is worth knowing because the error handling depends on it:
+`open` checks the whole structure and `plan` decides every byte, and **both
+refuse before touching the file**. A `Refused` therefore guarantees the file is
+unchanged, which is why `convert_error` keeps it distinct from an `Io` failure.
+Its `Plan::apply` can leave a file part-written, which is why writes here always
+go through a staged copy.
+
+### Crate survey (checked 2026-12-06)
+
+**MP4 is solved.** [`lofty`](https://crates.io/crates/lofty) writes iTunes-style
+`ilst` tags, is actively maintained (v0.26, released the day before this survey,
+~1.9M downloads), and covers other formats behind one API.
+[`mp4ameta`](https://crates.io/crates/mp4ameta) is the narrower purpose-built
+alternative (v0.13, ~1M downloads) but has been quiet since May 2025 — `lofty`
+uses it as its MP4 backend, so prefer `lofty`.
+[`mp4box`](https://crates.io/crates/mp4box) has an `edit` feature that fixes up
+box sizes and chunk offsets, useful if tag writing needs to grow the file.
+
+**MKV, as surveyed:** no crate *appeared* to edit Matroska tags in place well
+enough to point at a real library. `fastmkv` was then tested directly and
+adopted anyway — see "Backends in use" above for what that commits us to. The
+rest of the survey stands:
+
+- [`matroska`](https://crates.io/crates/matroska) (v0.30) and
+  [`matroska-demuxer`](https://crates.io/crates/matroska-demuxer) (v0.8) parse
+  tags but are read-only.
+- [`oxideav-mkv`](https://crates.io/crates/oxideav-mkv) (v0.0.12) has `MkvTag`
+  write support, but it applies while muxing — it rebuilds the file.
+- [`mkv-element`](https://crates.io/crates/mkv-element) (v0.4) is a low-level
+  EBML element reader/writer. Correct foundation, but the in-place tag surgery
+  would be ours to write and to get right.
+- [`fastmkv`](https://github.com/monomadic/fastmkv) is exactly the right shape
+  ("edit Matroska tags without touching the media"). It is unpublished on
+  crates.io, has 0 stars, and has had no commit since 2026-10-02 — but it holds
+  3 400 lines of dependency-free code with its own test suite, and it does what
+  it says. **It is what the project uses.** The risk is maintenance, not
+  correctness: nobody else is fixing it.
+
+The fallback, if `fastmkv` turns out to be a dead end, is to shell out to
+[`mkvpropedit`](https://mkvtoolnix.download/doc/mkvpropedit.html) as the Python
+prototype did — a documented runtime requirement, detected at startup, with MKV
+writes disabled with a clear reason rather than failing at write time. Because
+everything sits behind `ContainerIo`, that swap is one module.
+
+The author has also raised writing a Matroska library of their own. The same
+trait boundary is what makes that a drop-in replacement rather than a rewrite.
+
+One caveat to settle with the author first: Plex and Jellyfin largely ignore
+embedded Matroska tags and match on filename plus an online agent. Renaming may
+matter more than MKV tag writing, which is probably why the prototype did both.
