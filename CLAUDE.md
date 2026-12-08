@@ -16,11 +16,13 @@ heavy. Prefer a native solution over shelling out or pulling in a large
 dependency.
 
 **Current state:** folder selection, file discovery, ticking files in the grid,
-the metadata editor panel (title, year, genre), and **writing** title, year and
-genre to MP4/M4V and MKV/WebM files all work, behind a confirmation that shows
-what each file holds now. Reading tags back is implemented and is what the
-preview is built from. Not implemented: season/episode/collection fields, file
-renaming, a settings page. Do not claim otherwise in docs or commits.
+the metadata editor panel (title, year, genre), **writing** title, year and
+genre to MP4/M4V and MKV/WebM files, **series sequencing** (season plus a
+starting episode, numbered one per file), **file renaming** from a pattern, and
+a **settings page** for the four naming patterns all work, behind a confirmation
+that shows what each file holds now and what it will be called. Reading tags
+back is implemented and is what the preview is built from. Not implemented:
+collection fields. Do not claim otherwise in docs or commits.
 
 ## Commands
 
@@ -142,6 +144,11 @@ What is deliberately left uncovered, and why:
   needing a reseat. Not worth hand-building a container for.
 - `media/metadata.rs`, the exhausted-name arm of `temp_path` — needs 65 535
   staging files to already exist beside one video.
+- `media/metadata.rs`, the defensive arms inside `rename` and
+  `flag_name_clashes` — a path with no parent, a target equal to the source, and
+  a target that appeared since the plan was built. `plan` already rules the
+  first two out and reports the third as `NameProblem::Taken`; the arms stay
+  because they are the last thing between a pattern and the filesystem.
 - `open_folder_task` — its body awaits the XDG portal, which would put a real
   dialog on screen. The decision logic that surrounds it is covered through
   `Message::FolderPicked` / `Message::FolderDismissed`.
@@ -178,6 +185,7 @@ src/
     file.rs          MediaFile, the Column enum, table trait impls, formatting
     scanner.rs       blocking directory walk
     genre.rs         the Genre vocabulary
+    naming.rs        %Token% patterns, zero padding, file-name sanitizing
     edit.rs          EditFields: the editor's values and their validity rules
 i18n/en/video_metadata_editor.ftl   every user-facing string
 resources/           desktop entry, appstream metadata, app icon
@@ -188,6 +196,95 @@ build.rs             expands the desktop entry and metainfo from the .ftl via xd
 and is unit-tested directly. The table trait impls (`ItemCategory`,
 `ItemInterface`) live in `media/file.rs` because they are a property of the data,
 not of the window.
+
+## Series sequencing and renaming
+
+Both are **off by default** and each has its own switch, because they are
+different promises: one changes what a tag says, the other moves the user's
+file.
+
+- **The episode field is where the sequence starts, not a value shared by every
+  file.** Ticking ten files with season 1, episode 1 gives them E01 through E10,
+  in the order `checked_paths()` returns, which is sorted. A single shared
+  number would make every file want one name and would have been a
+  data-destroying default.
+- **Numbering skips files that will not be written.** `plan` reads every file
+  *before* assigning numbers, so an unsupported `.avi` in the middle of a
+  season does not consume an episode number and leave a gap. The same reasoning
+  drives `AppModel::editable_checked`, which is what the panel's range preview
+  and the overflow check count.
+- **The sequence refuses to wrap.** `episode_at` returns `None` past
+  `naming::MAX_NUMBER` rather than clamping, and `sequence_overflows` turns that
+  into a disabled button with a reason.
+- **A title is required for either switch**, since both build a name from it.
+  `EditFields::title_is_required` and `title_is_unusable_as_a_name` are what the
+  panel reports; `blocking_problem` picks the single most useful one to show.
+
+### Naming patterns
+
+`media/naming.rs` owns the pattern language: `%Title%`, `%Season%`, `%Episode%`
+and `%FileExtension%`, matched case-insensitively. Four patterns are stored in
+`Config` as separate `String` fields — film title, episode title, film file
+name, episode file name — and surfaced by the settings page through the
+`PatternField` enum in `app.rs`, so adding a pattern is a variant rather than
+four new messages.
+
+Rules worth keeping:
+
+- **An unrecognized token is left verbatim**, not dropped, so `%Studio%` shows
+  up in the preview as a visible typo instead of silently shortening the name.
+- **A blank pattern falls back to its default** in `Config::patterns()`, because
+  an empty pattern would name every file the same thing. The default is also the
+  field's placeholder, so the fallback is visible.
+- **The metadata title keeps the title as typed; only file names are
+  sanitized.** `Face/Off: The Movie` is a perfectly good tag and a terrible file
+  name, so the tag keeps its punctuation and the file becomes
+  `Face Off The Movie.mkv`. `sanitize_title` replaces the Windows *and* POSIX
+  reserved set with spaces (these files get served over SMB), collapses the
+  whitespace that creates, and drops trailing dots.
+- **`is_safe_file_name` is checked on the whole expanded name**, not only the
+  title, because the patterns themselves are user-editable: a pattern of
+  `../%Title%.%FileExtension%` would otherwise move the file out of its folder.
+
+### Renaming never overwrites
+
+Every way a rename could destroy a file is caught while planning, so the
+confirmation can explain it and the file can be skipped:
+
+- `NameProblem::Duplicate` — two ticked files want one name. Renaming without
+  sequencing does this to a whole selection, so **both** halves of a clash are
+  reported, not just the second. Note that extension is part of the name, so an
+  MKV and an MP4 rip of the same film do not clash.
+- `NameProblem::Taken` — a file outside the selection already has that name.
+- `NameProblem::Unusable` — the expanded name cannot be a file name.
+
+A planned rename that would shift `E01` onto an `E02` that is itself being
+renamed is **refused rather than resolved**. Doing it safely needs an ordered
+dance through temporary names, and quietly overwriting a rip is not an option.
+The user can rename in two passes.
+
+**A write reports where every file ended up, and the library follows it.**
+`WriteOutcome` is a struct rather than a `(path, result)` tuple precisely
+because a write can move its file: it carries `renamed_to`, `summarize` turns
+the successful ones into `WriteReport::renamed`, and `AppModel::finish_write`
+then calls `adopt_renames` before showing the report. That matters twice over,
+because both the grid *and* `AppModel::checked` are keyed by path — without it a
+renamed row keeps a name that no longer exists, and its tick is dropped as
+missing the next time a scan lands. A rename is only ever reported once it has
+actually happened, so a failed write never moves the app's bookkeeping.
+
+`finish_write` then rescans the folder, because a tag write changes
+modification times even when nothing is renamed, and the Modified column would
+otherwise be stale. The rescan is a *correction*: `adopt_renames` already left
+the library correct on its own, which is what keeps the behaviour right when
+there is no folder to rescan.
+
+`apply` writes tags first and renames second. That order is deliberate: the tag
+write is staged and atomic and is much more likely to be refused, so failing
+there leaves the file's name untouched — a far easier state to recover from than
+a renamed file with stale metadata. The existence check inside `rename` cannot
+close the race with the plan completely, but it means winning that race is the
+only way to lose data.
 
 ## Conventions
 
@@ -298,7 +395,8 @@ These cost time to rediscover:
 This is **done** for title, year and genre. The shape to keep:
 
 - `media/metadata.rs` holds the `ContainerIo` trait, the extension dispatch
-  (`backend_for`), and the staging helpers. `media/mkv.rs` and `media/mp4.rs`
+  (`backend_for`), the naming decisions (`plan`, `compose`,
+  `flag_name_clashes`), and the staging helpers. `media/mkv.rs` and `media/mp4.rs`
   are one backend each. The UI never learns what a container is: `app.rs` calls
   `metadata::plan` and `metadata::apply` and nothing else.
 - **A new container is a new module plus one arm in `backend_for`.** Nothing in
@@ -310,9 +408,12 @@ This is **done** for title, year and genre. The shape to keep:
   the user's file directly, however safe a library claims to be.
 - **Writing is confirmed, never immediate.** `Message::Update` only reads: it
   produces a `Vec<PlannedChange>` holding what each ticked file currently
-  carries, and that becomes `Modal::Confirm`. `Message::ConfirmUpdate` writes
-  the paths *out of the confirmed plan*, not out of `AppModel::checked`, so the
-  files written are exactly the files the user was shown.
+  carries, the title it will be given and the name it will be called, and that
+  becomes `Modal::Confirm`. `Message::ConfirmUpdate` passes *the confirmed plan
+  itself* to `metadata::apply`, not a list of paths and not
+  `AppModel::checked`, so the composed title and the new name that get applied
+  are literally the ones the user saw. `PlannedChange` is the instruction, not a
+  hint.
 - **Only filled fields are written.** A blank title leaves the existing title
   alone. That is what makes a bulk edit over a season useful, and
   `a_blank_field_leaves_what_the_file_already_holds` pins it in both backends.

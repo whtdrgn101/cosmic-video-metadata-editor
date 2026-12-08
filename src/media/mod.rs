@@ -11,10 +11,12 @@ pub mod genre;
 pub mod metadata;
 pub mod mkv;
 pub mod mp4;
+pub mod naming;
 pub mod scanner;
 
 pub use edit::EditFields;
 pub use file::{Column, MediaFile};
 pub use genre::Genre;
 pub use metadata::{MediaTags, MetadataError, PlannedChange, WriteOutcome, WriteReport};
+pub use naming::Patterns;
 pub use scanner::ScanOutcome;

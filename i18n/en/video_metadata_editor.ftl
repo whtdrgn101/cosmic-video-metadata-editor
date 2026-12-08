@@ -68,6 +68,22 @@ update = Update
 clear-fields = Clear fields
 nothing-checked = Tick the files in the list that you want to edit.
 
+## Series sequencing and renaming
+
+sequence-as-series = Sequence as series
+field-season = Season
+field-season-placeholder = e.g. 1
+field-episode = Episode
+field-episode-placeholder = Start at
+sequence-range = Episodes { $first } to { $last }, one per file, in the order listed.
+sequence-span = { $first } to { $last }
+rename-files = Rename files to match
+rename-note = Each file is renamed to match the title being written.
+needs-title = Enter a title: the name is built from it.
+title-unusable = This title cannot be turned into a file name.
+needs-numbers = Enter a season and the episode to start from.
+sequence-too-long = Too many files to number: the sequence would pass episode { $max }.
+
 ## Writing metadata
 
 confirm-title = Write metadata to these files?
@@ -85,6 +101,9 @@ confirm-skipped =
         [one] 1 ticked file will be skipped
        *[other] { $count } ticked files will be skipped
     }
+confirm-new-title = title: { $title }
+confirm-new-name = rename to: { $name }
+confirm-renaming = Files will be renamed as well as retagged.
 confirm-write = Write
 confirm-cancel = Cancel
 preparing = Reading current metadata…
@@ -106,6 +125,9 @@ report-close = Close
 error-unsupported = { $name }: not a container this application can edit ({ $detail })
 error-io = { $name }: { $detail }
 error-refused = { $name }: refused — { $detail }
+error-name-unusable = { $name }: { $wanted } cannot be used as a file name
+error-name-duplicate = { $name }: another checked file also wants the name { $wanted }
+error-name-taken = { $name }: a file named { $wanted } is already there
 checked-unsupported =
     { $count ->
         [one] 1 checked file is not an MP4 or Matroska file and will be skipped
@@ -115,3 +137,14 @@ checked-unsupported =
 ## Application
 
 quit = Quit
+
+## Settings
+
+settings = Settings
+settings-patterns = Naming patterns
+settings-tokens = Available tokens: { $tokens }
+settings-reset = Restore defaults
+pattern-movie-title = Film title
+pattern-episode-title = Episode title
+pattern-movie-file = Film file name
+pattern-episode-file = Episode file name

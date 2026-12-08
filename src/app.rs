@@ -4,9 +4,10 @@
 
 use crate::config::Config;
 use crate::fl;
+use crate::media::metadata::NameProblem;
 use crate::media::{
-    Column, EditFields, Genre, MediaFile, MediaTags, MetadataError, PlannedChange, ScanOutcome,
-    WriteOutcome, WriteReport, metadata, scanner,
+    Column, EditFields, Genre, MediaFile, MediaTags, MetadataError, Patterns, PlannedChange,
+    ScanOutcome, WriteOutcome, WriteReport, metadata, naming, scanner,
 };
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config;
@@ -148,6 +149,18 @@ pub enum Message {
     YearChanged(String),
     /// A genre was chosen, by its index in `Genre::ALL`.
     GenreSelected(usize),
+    /// Set whether the ticked files are numbered as consecutive episodes.
+    SeriesSet(bool),
+    /// The season field changed.
+    SeasonChanged(String),
+    /// The starting-episode field changed.
+    EpisodeChanged(String),
+    /// Set whether files are renamed to match the title being written.
+    RenameSet(bool),
+    /// A naming pattern was edited in the settings page.
+    PatternChanged(PatternField, String),
+    /// Restore every naming pattern to its default.
+    PatternsReset,
     /// Empty every editor field.
     ClearFields,
     /// Begin writing the editor's values to the ticked files.
@@ -262,7 +275,11 @@ impl cosmic::Application for AppModel {
             menu::root(fl!("view")).apply(Element::from),
             menu::items(
                 &KEY_BINDS,
-                vec![menu::Item::Button(fl!("about"), None, MenuAction::About)],
+                vec![
+                    menu::Item::Button(fl!("settings"), None, MenuAction::Settings),
+                    menu::Item::Divider,
+                    menu::Item::Button(fl!("about"), None, MenuAction::About),
+                ],
             ),
         );
 
@@ -291,6 +308,11 @@ impl cosmic::Application for AppModel {
                 |url| Message::LaunchUrl(url.to_string()),
                 Message::ToggleContextPage(ContextPage::About),
             ),
+            ContextPage::Settings => context_drawer::context_drawer(
+                self.settings_page(),
+                Message::ToggleContextPage(ContextPage::Settings),
+            )
+            .title(fl!("settings")),
         })
     }
 
@@ -413,13 +435,18 @@ impl cosmic::Application for AppModel {
 
             Message::ToggleEditor => self.editor_visible = !self.editor_visible,
 
+            // One block: every arm here only puts a typed value into the
+            // editor's fields, and none of them starts any work.
             Message::TitleChanged(title) => self.edit.set_title(title),
-
             Message::YearChanged(year) => self.edit.set_year(&year),
-
             Message::GenreSelected(index) => self.edit.set_genre_index(index),
-
+            Message::SeriesSet(sequence) => self.edit.set_sequence_as_series(sequence),
+            Message::SeasonChanged(season) => self.edit.set_season(&season),
+            Message::EpisodeChanged(episode) => self.edit.set_episode(&episode),
+            Message::RenameSet(rename) => self.edit.set_rename_files(rename),
             Message::ClearFields => self.edit.clear(),
+            Message::PatternChanged(field, pattern) => self.set_pattern(field, pattern),
+            Message::PatternsReset => self.reset_patterns(),
 
             Message::Update => return self.prepare_update(),
 
@@ -427,20 +454,13 @@ impl cosmic::Application for AppModel {
 
             Message::ConfirmUpdate => return self.write_update(),
 
-            Message::WriteFinished(report) => self.modal = Some(Modal::Report(*report)),
+            Message::WriteFinished(report) => return self.finish_write(*report),
 
             Message::DismissModal => self.modal = None,
 
             Message::Quit => return self.quit(),
 
-            Message::ToggleContextPage(context_page) => {
-                if self.context_page == context_page {
-                    self.core.window.show_context = !self.core.window.show_context;
-                } else {
-                    self.context_page = context_page;
-                    self.core.window.show_context = true;
-                }
-            }
+            Message::ToggleContextPage(context_page) => self.toggle_context_page(context_page),
 
             Message::UpdateConfig(config) => {
                 let rescan = config.scan_recursive != self.config.scan_recursive
@@ -641,6 +661,10 @@ impl AppModel {
             )
             .spacing(spacing.space_xxs);
 
+        let blocked = self
+            .blocking_problem()
+            .map(|text| widget::text::caption(text).class(cosmic::theme::Text::Accent));
+
         let summary = if checked == 0 {
             widget::text::caption(fl!("nothing-checked"))
         } else {
@@ -662,23 +686,28 @@ impl AppModel {
         let update = widget::button::suggested(fl!("update"))
             .width(Length::Fill)
             .on_press_maybe(
-                (checked > 0 && self.edit.is_applicable() && self.modal.is_none())
-                    .then_some(Message::Update),
+                (checked > 0
+                    && self.edit.is_applicable_to(self.editable_checked())
+                    && self.modal.is_none())
+                .then_some(Message::Update),
             );
 
         let clear = widget::button::text(fl!("clear-fields"))
             .width(Length::Fill)
             .on_press_maybe((!self.edit.is_empty()).then_some(Message::ClearFields));
 
-        widget::column::with_capacity(9)
+        widget::column::with_capacity(16)
             .push(widget::text::title4(fl!("editor-title")))
             .push(title)
             .push(year)
             .push_maybe(year_error)
             .push(genre)
             .push(widget::divider::horizontal::default())
+            .push(self.naming_controls())
+            .push(widget::divider::horizontal::default())
             .push(summary)
             .push_maybe(unsupported)
+            .push_maybe(blocked)
             .push(update)
             .push(clear)
             .spacing(spacing.space_s)
@@ -833,7 +862,7 @@ impl AppModel {
 
         self.modal = Some(Modal::Preparing);
 
-        cosmic::task::future(run_plan(paths))
+        cosmic::task::future(run_plan(paths, self.edit.clone(), self.patterns()))
     }
 
     /// Write the editor's values to the files the confirmation listed.
@@ -846,13 +875,9 @@ impl AppModel {
             return Task::none();
         };
 
-        let paths: Vec<PathBuf> = changes
-            .iter()
-            .filter(|change| change.is_writable())
-            .map(|change| change.path.clone())
-            .collect();
+        let changes: Vec<PlannedChange> = changes.clone();
 
-        if paths.is_empty() {
+        if !changes.iter().any(PlannedChange::is_writable) {
             self.modal = None;
             return Task::none();
         }
@@ -860,7 +885,262 @@ impl AppModel {
         let fields = self.edit.clone();
         self.modal = Some(Modal::Writing);
 
-        cosmic::task::future(run_write(paths, fields))
+        cosmic::task::future(run_write(changes, fields))
+    }
+
+    /// Take the write's report, adopt whatever it renamed, and refresh the
+    /// grid so the library agrees with the disk.
+    fn finish_write(&mut self, report: WriteReport) -> Task<cosmic::Action<Message>> {
+        self.adopt_renames(&report.renamed);
+
+        let touched = !report.is_empty();
+        self.modal = Some(Modal::Report(report));
+
+        // A write changes modification times, and a rename changes names, so
+        // the only honest way to show the result is to look again. Skipped
+        // when nothing was written, which would make the walk pure waste.
+        if let (true, Some(root)) = (touched, self.scan_root.clone()) {
+            self.scanning = true;
+            return self.scan_task(root);
+        }
+
+        Task::none()
+    }
+
+    /// Point the library at the names the write gave the files.
+    ///
+    /// Done here rather than left to the rescan because the grid *and*
+    /// `AppModel::checked` are both keyed by path. Without it a renamed file's
+    /// tick would be dropped as missing when the scan came back, and until it
+    /// did the row would still show a name that no longer exists.
+    ///
+    /// The modification time is left as it was; the rescan that follows is
+    /// what corrects it.
+    fn adopt_renames(&mut self, renamed: &[(PathBuf, PathBuf)]) {
+        if renamed.is_empty() {
+            return;
+        }
+
+        let moved: HashMap<&PathBuf, &PathBuf> =
+            renamed.iter().map(|(from, to)| (from, to)).collect();
+        let scan_root = self.scan_root.clone();
+
+        for file in &mut self.files {
+            let Some(destination) = moved.get(&file.path) else {
+                continue;
+            };
+
+            // `MediaFile::new` measures the folder column against the scan
+            // root, so it has to be given the root and not the parent.
+            let root = scan_root
+                .as_deref()
+                .or_else(|| destination.parent())
+                .unwrap_or(destination);
+
+            *file = MediaFile::new((*destination).clone(), root, file.size, file.modified);
+        }
+
+        for (from, to) in renamed {
+            if self.checked.remove(from) {
+                self.checked.insert(to.clone());
+            }
+        }
+
+        self.rebuild_table();
+    }
+
+    /// How many ticked files this application could actually edit.
+    ///
+    /// The episode sequence is numbered over these, not over every tick, so a
+    /// stray `.avi` in the selection neither consumes an episode number nor
+    /// drags the range past the end of the numbering.
+    fn editable_checked(&self) -> usize {
+        self.checked
+            .iter()
+            .filter(|path| metadata::is_editable(path))
+            .count()
+    }
+
+    /// The first and last episode number the current selection would get.
+    ///
+    /// `None` when the selection is not a sequence, or when the numbers needed
+    /// to work it out are not in the fields yet.
+    fn sequence_range(&self) -> Option<(String, String)> {
+        if !self.edit.sequence_as_series {
+            return None;
+        }
+
+        let count = self.editable_checked();
+        let first = self.edit.episode_at(0)?;
+        let last = self.edit.episode_at(count.saturating_sub(1))?;
+
+        Some((naming::pad(first), naming::pad(last)))
+    }
+
+    /// Why the editor's values cannot be applied, in the user's words.
+    ///
+    /// Only one reason is shown: the first thing to fix. Reporting all of them
+    /// at once would be a wall of text for a panel this narrow.
+    fn blocking_problem(&self) -> Option<String> {
+        if self.edit.title_is_required() {
+            return Some(fl!("needs-title"));
+        }
+        if self.edit.title_is_unusable_as_a_name() {
+            return Some(fl!("title-unusable"));
+        }
+        if self.edit.series_is_invalid() {
+            return Some(fl!("needs-numbers"));
+        }
+        if self.edit.sequence_overflows(self.editable_checked()) {
+            return Some(fl!("sequence-too-long", max = naming::MAX_NUMBER));
+        }
+
+        None
+    }
+
+    /// Shows `page` in the context drawer, or closes the drawer if it is
+    /// already the page on show.
+    ///
+    /// Asking for the page you are already looking at is how the menu entry
+    /// doubles as a way back out.
+    fn toggle_context_page(&mut self, page: ContextPage) {
+        if self.context_page == page {
+            self.core.window.show_context = !self.core.window.show_context;
+        } else {
+            self.context_page = page;
+            self.core.window.show_context = true;
+        }
+    }
+
+    /// The naming patterns in force, read from the configuration.
+    fn patterns(&self) -> Patterns {
+        self.config.patterns()
+    }
+
+    /// Stores one edited naming pattern.
+    ///
+    /// Stored as typed, including while it is half-written: a pattern is only
+    /// interpreted when it is used, so an in-progress edit costs nothing.
+    fn set_pattern(&mut self, field: PatternField, pattern: String) {
+        field.set(&mut self.config, pattern);
+        self.store_config();
+    }
+
+    /// Restores every naming pattern to its default.
+    fn reset_patterns(&mut self) {
+        let defaults = Config::default();
+
+        for field in PatternField::ALL {
+            field.set(&mut self.config, field.get(&defaults).to_owned());
+        }
+
+        self.store_config();
+    }
+
+    /// Whether any naming pattern differs from its default.
+    fn patterns_are_customized(&self) -> bool {
+        let defaults = Config::default();
+
+        PatternField::ALL
+            .iter()
+            .any(|field| field.get(&self.config) != field.get(&defaults))
+    }
+
+    /// The series and renaming controls, which together decide the new name.
+    ///
+    /// Split out of [`AppModel::editor_panel`] because the two switches, their
+    /// number fields and their explanations are one idea, not five.
+    fn naming_controls(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+
+        let numbers = self.edit.sequence_as_series.then(|| {
+            widget::row::with_capacity(2)
+                .push(
+                    widget::text_input(fl!("field-season-placeholder"), &self.edit.season_input)
+                        .label(fl!("field-season"))
+                        .on_input(Message::SeasonChanged)
+                        .width(Length::Fill),
+                )
+                .push(
+                    widget::text_input(fl!("field-episode-placeholder"), &self.edit.episode_input)
+                        .label(fl!("field-episode"))
+                        .on_input(Message::EpisodeChanged)
+                        .width(Length::Fill),
+                )
+                .spacing(spacing.space_xs)
+        });
+
+        // Spells out the increment before the dialog does, so the switch's
+        // effect is not a surprise.
+        let sequence_note = self.sequence_range().map(|(first, last)| {
+            widget::text::caption(fl!("sequence-range", first = first, last = last))
+        });
+
+        let rename_note = self
+            .edit
+            .rename_files
+            .then(|| widget::text::caption(fl!("rename-note")));
+
+        widget::column::with_capacity(5)
+            .push(
+                // `Toggler` defaults to no gap between label and switch.
+                widget::toggler(self.edit.sequence_as_series)
+                    .label(fl!("sequence-as-series"))
+                    .spacing(spacing.space_xs)
+                    .on_toggle(Message::SeriesSet),
+            )
+            .push_maybe(numbers)
+            .push_maybe(sequence_note)
+            .push(
+                widget::toggler(self.edit.rename_files)
+                    .label(fl!("rename-files"))
+                    .spacing(spacing.space_xs)
+                    .on_toggle(Message::RenameSet),
+            )
+            .push_maybe(rename_note)
+            .spacing(spacing.space_s)
+            .into()
+    }
+
+    /// The settings shown in the context drawer.
+    ///
+    /// Each pattern is stored as it is typed, so an in-progress edit is never
+    /// lost; a pattern left empty falls back to its default when used, which
+    /// is why the default is also the field's placeholder.
+    fn settings_page(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+
+        let mut fields =
+            widget::column::with_capacity(PatternField::ALL.len() + 3).spacing(spacing.space_s);
+
+        fields = fields.push(widget::text::body(fl!("settings-patterns")));
+        fields = fields.push(widget::text::caption(fl!(
+            "settings-tokens",
+            tokens = naming::TOKENS
+                .iter()
+                .map(|token| format!("%{token}%"))
+                .collect::<Vec<String>>()
+                .join("  ")
+        )));
+
+        for field in PatternField::ALL {
+            fields = fields.push(
+                widget::text_input(field.default_pattern(), field.get(&self.config))
+                    .label(field.label())
+                    .on_input(move |pattern| Message::PatternChanged(field, pattern))
+                    .width(Length::Fill),
+            );
+        }
+
+        fields
+            .push(
+                widget::button::standard(fl!("settings-reset")).on_press_maybe(
+                    self.patterns_are_customized()
+                        .then_some(Message::PatternsReset),
+                ),
+            )
+            .apply(widget::scrollable::vertical)
+            .into()
     }
 
     /// The ticked paths, in a stable order so a preview reads the same twice.
@@ -883,11 +1163,22 @@ impl AppModel {
     /// Only the filled fields appear, because only they will be written.
     fn values_summary(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
-        let mut column = widget::column::with_capacity(4).spacing(spacing.space_xxs);
+        let mut column = widget::column::with_capacity(7).spacing(spacing.space_xxs);
 
         column = column.push(widget::text::body(fl!("confirm-values")));
 
-        if let Some(title) = self.edit.title() {
+        // While sequencing, the title differs per file, so the shared summary
+        // shows the season and the span instead and each file lists its own.
+        if let (true, Some(season)) = (self.edit.is_episodic(), self.edit.season()) {
+            column = column.push(field_row(&fl!("field-season"), &naming::pad(season)));
+
+            if let Some((first, last)) = self.sequence_range() {
+                column = column.push(field_row(
+                    &fl!("field-episode"),
+                    &fl!("sequence-span", first = first, last = last),
+                ));
+            }
+        } else if let Some(title) = self.edit.title() {
             column = column.push(field_row(&fl!("field-title"), title));
         }
         if let Some(year) = self.edit.year() {
@@ -895,6 +1186,12 @@ impl AppModel {
         }
         if let Some(genre) = self.edit.genre {
             column = column.push(field_row(&fl!("field-genre"), genre.label()));
+        }
+
+        if self.edit.rename_files {
+            column = column.push(
+                widget::text::caption(fl!("confirm-renaming")).class(cosmic::theme::Text::Accent),
+            );
         }
 
         column.into()
@@ -919,19 +1216,36 @@ impl AppModel {
                     |summary| fl!("confirm-current", summary = summary),
                 );
 
+            let new_title = change.new_title.as_ref().map(|title| {
+                widget::text::caption(fl!("confirm-new-title", title = title.clone()))
+            });
+
+            // The rename is the destructive half of the change, so it is
+            // called out rather than listed in the same grey as the rest.
+            let new_name = change.new_name().map(|name| {
+                widget::text::caption(fl!("confirm-new-name", name = name.to_owned()))
+                    .class(cosmic::theme::Text::Accent)
+            });
+
             listed = listed.push(
-                widget::column::with_capacity(2)
+                widget::column::with_capacity(4)
                     .push(widget::text::body(change.file_name()))
-                    .push(widget::text::caption(current)),
+                    .push(widget::text::caption(current))
+                    .push_maybe(new_title)
+                    .push_maybe(new_name),
             );
         }
 
         for change in changes.iter().filter(|change| !change.is_writable()) {
-            if let Err(error) = change.current.as_ref() {
-                listed = listed.push(
-                    widget::text::caption(error_text(&change.file_name(), error))
-                        .class(cosmic::theme::Text::Accent),
-                );
+            let reason = match (change.current.as_ref(), change.problem.as_ref()) {
+                (Err(error), _) => Some(error_text(&change.file_name(), error)),
+                (_, Some(problem)) => Some(name_problem_text(&change.file_name(), problem)),
+                (Ok(_), None) => None,
+            };
+
+            if let Some(reason) = reason {
+                listed =
+                    listed.push(widget::text::caption(reason).class(cosmic::theme::Text::Accent));
             }
         }
 
@@ -1113,11 +1427,23 @@ fn error_text(name: &str, error: &MetadataError) -> String {
     }
 }
 
-/// Reads the ticked files' current metadata on the blocking pool.
+/// A file name and why it cannot be given the name its pattern produced.
+fn name_problem_text(name: &str, problem: &NameProblem) -> String {
+    let wanted = problem.name().to_owned();
+
+    match problem {
+        NameProblem::Unusable(_) => fl!("error-name-unusable", name = name, wanted = wanted),
+        NameProblem::Duplicate(_) => fl!("error-name-duplicate", name = name, wanted = wanted),
+        NameProblem::Taken(_) => fl!("error-name-taken", name = name, wanted = wanted),
+    }
+}
+
+/// Reads the ticked files' current metadata and works out what each becomes,
+/// on the blocking pool.
 ///
 /// Named, like [`run_scan`], so a test runtime can drive the whole path.
-async fn run_plan(paths: Vec<PathBuf>) -> Message {
-    let changes = tokio::task::spawn_blocking(move || metadata::plan(&paths))
+async fn run_plan(paths: Vec<PathBuf>, fields: EditFields, patterns: Patterns) -> Message {
+    let changes = tokio::task::spawn_blocking(move || metadata::plan(&paths, &fields, &patterns))
         .await
         .unwrap_or_else(|why| {
             eprintln!("metadata preview task failed: {why}");
@@ -1132,10 +1458,14 @@ async fn run_plan(paths: Vec<PathBuf>) -> Message {
 ///
 /// A panic in the pool is reported as every file having failed, rather than as
 /// a silent success: the user must never be told a write happened that did not.
-async fn run_write(paths: Vec<PathBuf>, fields: EditFields) -> Message {
-    let fallback = paths.clone();
+async fn run_write(changes: Vec<PlannedChange>, fields: EditFields) -> Message {
+    let fallback: Vec<PathBuf> = changes
+        .iter()
+        .filter(|change| change.is_writable())
+        .map(|change| change.path.clone())
+        .collect();
 
-    let outcomes = tokio::task::spawn_blocking(move || metadata::apply(&paths, &fields))
+    let outcomes = tokio::task::spawn_blocking(move || metadata::apply(&changes, &fields))
         .await
         .unwrap_or_else(|why| {
             eprintln!("metadata write task failed: {why}");
@@ -1144,7 +1474,11 @@ async fn run_write(paths: Vec<PathBuf>, fields: EditFields) -> Message {
 
             fallback
                 .into_iter()
-                .map(|path| (path, Err(MetadataError::Io(detail.clone()))))
+                .map(|path| WriteOutcome {
+                    path,
+                    renamed_to: None,
+                    result: Err(MetadataError::Io(detail.clone())),
+                })
                 .collect::<Vec<WriteOutcome>>()
         });
 
@@ -1238,12 +1572,81 @@ fn open_folder_task() -> Task<cosmic::Action<Message>> {
 pub enum ContextPage {
     #[default]
     About,
+    /// The naming patterns, and anything else worth keeping between runs.
+    Settings,
+}
+
+/// Which naming pattern a settings field edits.
+///
+/// One enum rather than four messages keeps the settings page a loop over
+/// [`PatternField::ALL`], so adding a pattern is a variant and nothing else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PatternField {
+    /// The metadata title of a film.
+    MovieTitle,
+    /// The metadata title of an episode.
+    EpisodeTitle,
+    /// The file name of a film.
+    MovieFile,
+    /// The file name of an episode.
+    EpisodeFile,
+}
+
+impl PatternField {
+    /// Every pattern, in the order the settings page shows them.
+    pub const ALL: [Self; 4] = [
+        Self::MovieTitle,
+        Self::EpisodeTitle,
+        Self::MovieFile,
+        Self::EpisodeFile,
+    ];
+
+    /// The label for this pattern's field.
+    fn label(self) -> String {
+        match self {
+            Self::MovieTitle => fl!("pattern-movie-title"),
+            Self::EpisodeTitle => fl!("pattern-episode-title"),
+            Self::MovieFile => fl!("pattern-movie-file"),
+            Self::EpisodeFile => fl!("pattern-episode-file"),
+        }
+    }
+
+    /// This pattern as currently stored.
+    fn get(self, config: &Config) -> &str {
+        match self {
+            Self::MovieTitle => &config.movie_title_pattern,
+            Self::EpisodeTitle => &config.episode_title_pattern,
+            Self::MovieFile => &config.movie_file_pattern,
+            Self::EpisodeFile => &config.episode_file_pattern,
+        }
+    }
+
+    /// Stores `pattern` as this pattern's value.
+    fn set(self, config: &mut Config, pattern: String) {
+        match self {
+            Self::MovieTitle => config.movie_title_pattern = pattern,
+            Self::EpisodeTitle => config.episode_title_pattern = pattern,
+            Self::MovieFile => config.movie_file_pattern = pattern,
+            Self::EpisodeFile => config.episode_file_pattern = pattern,
+        }
+    }
+
+    /// This pattern's default, shown as the field's placeholder.
+    fn default_pattern(self) -> &'static str {
+        match self {
+            Self::MovieTitle => naming::DEFAULT_MOVIE_TITLE,
+            Self::EpisodeTitle => naming::DEFAULT_EPISODE_TITLE,
+            Self::MovieFile => naming::DEFAULT_MOVIE_FILE,
+            Self::EpisodeFile => naming::DEFAULT_EPISODE_FILE,
+        }
+    }
 }
 
 /// Actions reachable from the menu bar and keyboard shortcuts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuAction {
     About,
+    Settings,
     OpenFolder,
     Rescan,
     ToggleRecursive,
@@ -1256,6 +1659,7 @@ impl menu::action::MenuAction for MenuAction {
     fn message(&self) -> Self::Message {
         match self {
             Self::About => Message::ToggleContextPage(ContextPage::About),
+            Self::Settings => Message::ToggleContextPage(ContextPage::Settings),
             Self::OpenFolder => Message::OpenFolder,
             Self::Rescan => Message::Rescan,
             Self::ToggleRecursive => Message::RecursiveToggled,
@@ -2168,7 +2572,16 @@ mod tests {
 
     /// Whether the Update button would be pressable in this state.
     fn update_is_enabled(app: &AppModel) -> bool {
-        !app.checked.is_empty() && app.edit.is_applicable()
+        !app.checked.is_empty() && app.edit.is_applicable_to(app.editable_checked())
+    }
+
+    /// The plan the application itself would build for its ticked files.
+    ///
+    /// Tests go through this rather than calling `metadata::plan` directly so
+    /// that the editor's fields and the configured patterns are always the ones
+    /// the running application would have used.
+    fn plan_for(app: &AppModel) -> Vec<PlannedChange> {
+        metadata::plan(&app.checked_paths(), &app.edit, &app.patterns())
     }
 
     #[test]
@@ -2325,7 +2738,7 @@ mod tests {
         let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
 
         let _ = app.update(Message::Update);
-        let changes = metadata::plan(&app.checked_paths());
+        let changes = plan_for(&app);
         let _ = app.update(Message::PlanPrepared(changes));
 
         let Some(Modal::Confirm(listed)) = app.modal.as_ref() else {
@@ -2342,14 +2755,15 @@ mod tests {
         let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
         let paths = app.checked_paths();
 
-        let _ = app.update(Message::PlanPrepared(metadata::plan(&paths)));
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes.clone()));
         let _ = app.update(Message::ConfirmUpdate);
 
         assert_eq!(app.modal, Some(Modal::Writing));
         assert!(app.dialog().is_some());
 
         // The task runs on the runtime; drive the same path a test can reach.
-        let outcomes = metadata::apply(&paths, &app.edit);
+        let outcomes = metadata::apply(&changes, &app.edit);
         let _ = app.update(Message::WriteFinished(Box::new(metadata::summarize(
             &outcomes,
         ))));
@@ -2391,7 +2805,7 @@ mod tests {
         let _ = app.update(Message::RowToggled(entity));
         app.edit.set_title("Blade Runner");
 
-        let changes = metadata::plan(&app.checked_paths());
+        let changes = plan_for(&app);
         let _ = app.update(Message::PlanPrepared(changes));
         let _ = app.update(Message::ConfirmUpdate);
 
@@ -2405,7 +2819,27 @@ mod tests {
         let good = app.checked_paths().remove(0);
         let missing = scratch.path("gone.mkv");
 
-        let outcomes = metadata::apply(&[good, missing], &app.edit);
+        // The missing file is claimed to have been readable when the plan was
+        // made. Planning it honestly would mark it unwritable and skip it, and
+        // this test is about the report naming a write that actually failed.
+        let changes = vec![
+            PlannedChange {
+                path: good,
+                current: Ok(MediaTags::default()),
+                new_title: Some("Blade Runner".to_owned()),
+                rename_to: None,
+                problem: None,
+            },
+            PlannedChange {
+                path: missing,
+                current: Ok(MediaTags::default()),
+                new_title: Some("Blade Runner".to_owned()),
+                rename_to: None,
+                problem: None,
+            },
+        ];
+
+        let outcomes = metadata::apply(&changes, &app.edit);
         let _ = app.update(Message::WriteFinished(Box::new(metadata::summarize(
             &outcomes,
         ))));
@@ -2439,9 +2873,11 @@ mod tests {
         let path = app.checked_paths().remove(0);
 
         let _ = app.update(Message::Update);
-        let _ = app.update(Message::PlanPrepared(metadata::plan(std::slice::from_ref(
-            &path,
-        ))));
+        let _ = app.update(Message::PlanPrepared(metadata::plan(
+            std::slice::from_ref(&path),
+            &app.edit,
+            &app.patterns(),
+        )));
         let _ = app.update(Message::DismissModal);
 
         assert_eq!(app.modal, None);
@@ -2525,7 +2961,11 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("build a runtime");
-        let message = runtime.block_on(run_plan(vec![path.clone()]));
+        let message = runtime.block_on(run_plan(
+            vec![path.clone()],
+            EditFields::default(),
+            Patterns::default(),
+        ));
 
         let Message::PlanPrepared(changes) = message else {
             panic!("expected a prepared plan");
@@ -2545,7 +2985,8 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("build a runtime");
-        let message = runtime.block_on(run_write(vec![path.clone()], fields));
+        let changes = metadata::plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        let message = runtime.block_on(run_write(changes, fields));
 
         let Message::WriteFinished(report) = message else {
             panic!("expected a finished write");
@@ -2563,10 +3004,21 @@ mod tests {
         let scratch = MetaScratch::new("app-run-write-fail");
         let missing = scratch.path("gone.mkv");
 
+        // Hand-built rather than planned: planning would mark a missing file
+        // unwritable and skip it, so the only way to reach the write failure
+        // itself is to claim the file was readable when the plan was made.
+        let changes = vec![PlannedChange {
+            path: missing,
+            current: Ok(MediaTags::default()),
+            new_title: None,
+            rename_to: None,
+            problem: None,
+        }];
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("build a runtime");
-        let message = runtime.block_on(run_write(vec![missing], EditFields::default()));
+        let message = runtime.block_on(run_write(changes, EditFields::default()));
 
         let Message::WriteFinished(report) = message else {
             panic!("expected a finished write");
@@ -2583,7 +3035,11 @@ mod tests {
         let mut paths = app.checked_paths();
         paths.push(unsupported);
 
-        let _ = app.update(Message::PlanPrepared(metadata::plan(&paths)));
+        let _ = app.update(Message::PlanPrepared(metadata::plan(
+            &paths,
+            &app.edit,
+            &app.patterns(),
+        )));
 
         assert!(app.dialog().is_some());
         let _ = app.view();
@@ -2596,8 +3052,516 @@ mod tests {
         app.edit.clear();
         app.edit.set_genre_index(Genre::Horror.index());
 
-        let _ = app.update(Message::PlanPrepared(metadata::plan(&app.checked_paths())));
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes));
 
         assert!(app.dialog().is_some());
+    }
+
+    // ---------- series sequencing and renaming ----------
+
+    #[test]
+    fn the_series_switch_and_its_numbers_land_in_the_fields() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::SeriesSet(true));
+        let _ = app.update(Message::SeasonChanged("2".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("5".to_owned()));
+
+        assert!(app.edit.sequence_as_series);
+        assert_eq!(app.edit.season(), Some(2));
+        assert_eq!(app.edit.episode(), Some(5));
+
+        let _ = app.update(Message::SeriesSet(false));
+        assert!(!app.edit.sequence_as_series);
+    }
+
+    #[test]
+    fn the_rename_switch_lands_in_the_fields() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::RenameSet(true));
+        assert!(app.edit.rename_files);
+
+        let _ = app.update(Message::RenameSet(false));
+        assert!(!app.edit.rename_files);
+    }
+
+    #[test]
+    fn the_number_fields_refuse_anything_that_is_not_a_number() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::SeasonChanged("s2".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("e5".to_owned()));
+
+        assert_eq!(app.edit.season_input, "2");
+        assert_eq!(app.edit.episode_input, "5");
+
+        // Text with no digits in it leaves nothing behind.
+        let _ = app.update(Message::SeasonChanged("season two".to_owned()));
+        assert_eq!(app.edit.season_input, "");
+    }
+
+    #[test]
+    fn the_range_shown_covers_every_editable_ticked_file() {
+        let mut app = loaded(&["a.mp4", "b.mkv", "c.mkv"]);
+        for name in ["a.mp4", "b.mkv", "c.mkv"] {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+
+        let _ = app.update(Message::SeriesSet(true));
+        let _ = app.update(Message::SeasonChanged("1".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("1".to_owned()));
+
+        assert_eq!(
+            app.sequence_range(),
+            Some(("01".to_owned(), "03".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_file_this_app_cannot_edit_is_left_out_of_the_range() {
+        // The `.avi` is ticked but unsupported, so it takes no episode number
+        // and the range must not stretch to cover it.
+        let mut app = loaded(&["a.mp4", "home-movie.avi"]);
+        for name in ["a.mp4", "home-movie.avi"] {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+
+        let _ = app.update(Message::SeriesSet(true));
+        let _ = app.update(Message::SeasonChanged("1".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("1".to_owned()));
+
+        assert_eq!(app.editable_checked(), 1);
+        assert_eq!(
+            app.sequence_range(),
+            Some(("01".to_owned(), "01".to_owned()))
+        );
+    }
+
+    #[test]
+    fn no_range_is_shown_until_there_is_something_to_show() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+
+        assert_eq!(app.sequence_range(), None, "not a series yet");
+
+        let _ = app.update(Message::SeriesSet(true));
+        assert_eq!(app.sequence_range(), None, "no numbers typed yet");
+    }
+
+    #[test]
+    fn update_is_blocked_until_the_sequence_is_fully_described() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::SeriesSet(true));
+
+        assert!(!update_is_enabled(&app));
+        assert_eq!(app.blocking_problem(), Some(fl!("needs-title")));
+
+        let _ = app.update(Message::TitleChanged("Firefly".to_owned()));
+        assert!(!update_is_enabled(&app));
+        assert_eq!(app.blocking_problem(), Some(fl!("needs-numbers")));
+
+        let _ = app.update(Message::SeasonChanged("1".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("1".to_owned()));
+
+        assert_eq!(app.blocking_problem(), None);
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn update_is_blocked_while_renaming_has_no_usable_title() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::RenameSet(true));
+
+        assert_eq!(app.blocking_problem(), Some(fl!("needs-title")));
+
+        let _ = app.update(Message::TitleChanged("///".to_owned()));
+        assert_eq!(app.blocking_problem(), Some(fl!("title-unusable")));
+        assert!(!update_is_enabled(&app));
+
+        let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
+        assert_eq!(app.blocking_problem(), None);
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn update_is_blocked_when_the_sequence_would_run_off_the_end() {
+        let mut app = loaded(&["a.mp4", "b.mkv", "c.mkv"]);
+        for name in ["a.mp4", "b.mkv", "c.mkv"] {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+
+        let _ = app.update(Message::TitleChanged("Firefly".to_owned()));
+        let _ = app.update(Message::SeriesSet(true));
+        let _ = app.update(Message::SeasonChanged("1".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("998".to_owned()));
+
+        assert_eq!(
+            app.blocking_problem(),
+            Some(fl!("sequence-too-long", max = naming::MAX_NUMBER))
+        );
+        assert!(!update_is_enabled(&app));
+    }
+
+    #[test]
+    fn the_editor_builds_with_the_naming_controls_open() {
+        let mut app = loaded(&["a.mp4", "b.mkv"]);
+        for name in ["a.mp4", "b.mkv"] {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+
+        let _ = app.update(Message::TitleChanged("Firefly".to_owned()));
+        let _ = app.update(Message::SeriesSet(true));
+        let _ = app.update(Message::SeasonChanged("1".to_owned()));
+        let _ = app.update(Message::EpisodeChanged("1".to_owned()));
+        let _ = app.update(Message::RenameSet(true));
+
+        // Builds the panel in the state with every optional row on screen.
+        let _ = app.editor_panel();
+        let _ = app.naming_controls();
+        let _ = app.view();
+    }
+
+    #[test]
+    fn a_sequenced_plan_previews_each_file_s_own_title_and_name() {
+        let scratch = MetaScratch::new("app-sequence-preview");
+        let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
+        app.edit.set_title("Firefly");
+        app.edit.set_sequence_as_series(true);
+        app.edit.set_season("1");
+        app.edit.set_episode("1");
+        app.edit.set_rename_files(true);
+
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes));
+
+        let Some(Modal::Confirm(listed)) = app.modal.as_ref() else {
+            panic!("expected a confirmation, got {:?}", app.modal);
+        };
+        assert_eq!(listed.len(), 2);
+
+        let titles: Vec<&str> = listed
+            .iter()
+            .filter_map(|change| change.new_title.as_deref())
+            .collect();
+        assert_eq!(titles, ["Firefly - S01 - E01", "Firefly - S01 - E02"]);
+
+        let names: Vec<&str> = listed.iter().filter_map(PlannedChange::new_name).collect();
+        assert_eq!(
+            names,
+            ["Firefly - S01 - E01.mkv", "Firefly - S01 - E02.mp4"]
+        );
+
+        // The dialog has to render the renames it is promising.
+        assert!(app.dialog().is_some());
+    }
+
+    #[test]
+    fn confirming_a_sequenced_rename_retags_and_moves_every_file() {
+        let scratch = MetaScratch::new("app-sequence-write");
+        let mut app = ready_to_write(&scratch, &["sample.mkv", "sample.mp4"]);
+        app.edit.set_title("Firefly");
+        app.edit.set_sequence_as_series(true);
+        app.edit.set_season("1");
+        app.edit.set_episode("1");
+        app.edit.set_rename_files(true);
+
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes.clone()));
+        let _ = app.update(Message::ConfirmUpdate);
+        assert_eq!(app.modal, Some(Modal::Writing));
+
+        let outcomes = metadata::apply(&changes, &app.edit);
+        let _ = app.update(Message::WriteFinished(Box::new(metadata::summarize(
+            &outcomes,
+        ))));
+
+        let Some(Modal::Report(report)) = app.modal.as_ref() else {
+            panic!("expected a report, got {:?}", app.modal);
+        };
+        assert_eq!(report.written, 2);
+        assert!(report.is_clean());
+
+        let first = scratch.path("Firefly - S01 - E01.mkv");
+        let second = scratch.path("Firefly - S01 - E02.mp4");
+        assert!(first.is_file(), "the first episode should be renamed");
+        assert!(second.is_file(), "the second episode should be renamed");
+        assert_eq!(
+            metadata::read(&first).expect("read back").title.as_deref(),
+            Some("Firefly - S01 - E01")
+        );
+    }
+
+    #[test]
+    fn a_refused_rename_is_reported_in_the_confirmation() {
+        let scratch = MetaScratch::new("app-rename-clash");
+        // Both MP4s, so both want `Blade Runner.mp4`. An MKV and an MP4 of the
+        // same film would not clash, since the extension keeps them apart.
+        let mut app = ready_to_write(&scratch, &["sample.mp4", "silent.mp4"]);
+        app.edit.set_title("Blade Runner");
+        app.edit.set_rename_files(true);
+
+        // Not sequencing, so both files want the one name.
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes));
+
+        let Some(Modal::Confirm(listed)) = app.modal.as_ref() else {
+            panic!("expected a confirmation, got {:?}", app.modal);
+        };
+        assert!(listed.iter().all(|change| !change.is_writable()));
+
+        // The dialog must render the refusals, and offer no way to write.
+        assert!(app.dialog().is_some());
+
+        let _ = app.update(Message::ConfirmUpdate);
+        assert_eq!(app.modal, None, "nothing writable means nothing to write");
+    }
+
+    #[test]
+    fn every_name_problem_has_a_sentence_of_its_own() {
+        for problem in [
+            NameProblem::Unusable("x.mkv".to_owned()),
+            NameProblem::Duplicate("x.mkv".to_owned()),
+            NameProblem::Taken("x.mkv".to_owned()),
+        ] {
+            let text = name_problem_text("source.mkv", &problem);
+
+            assert!(text.contains("source.mkv"), "{text}");
+            assert!(text.contains("x.mkv"), "{text}");
+        }
+    }
+
+    // ---------- the settings page ----------
+
+    #[test]
+    fn the_settings_page_opens_from_the_view_menu() {
+        use cosmic::widget::menu::action::MenuAction as _;
+
+        assert!(matches!(
+            MenuAction::Settings.message(),
+            Message::ToggleContextPage(ContextPage::Settings)
+        ));
+
+        let mut app = AppModel::for_test();
+        let _ = app.update(Message::ToggleContextPage(ContextPage::Settings));
+
+        assert_eq!(app.context_page, ContextPage::Settings);
+        assert!(app.core.window.show_context);
+        assert!(app.context_drawer().is_some());
+
+        // Asking again closes it.
+        let _ = app.update(Message::ToggleContextPage(ContextPage::Settings));
+        assert!(!app.core.window.show_context);
+    }
+
+    #[test]
+    fn editing_a_pattern_stores_it_and_reaches_the_plan() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::PatternChanged(
+            PatternField::EpisodeFile,
+            "S%Season%E%Episode%.%FileExtension%".to_owned(),
+        ));
+
+        assert_eq!(
+            app.config.episode_file_pattern,
+            "S%Season%E%Episode%.%FileExtension%"
+        );
+        assert_eq!(
+            app.patterns().file_pattern(true),
+            "S%Season%E%Episode%.%FileExtension%"
+        );
+        assert!(app.patterns_are_customized());
+    }
+
+    #[test]
+    fn a_custom_pattern_is_what_the_preview_uses() {
+        let scratch = MetaScratch::new("app-custom-pattern");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_title("Firefly");
+        app.edit.set_sequence_as_series(true);
+        app.edit.set_season("1");
+        app.edit.set_episode("4");
+        app.edit.set_rename_files(true);
+        let _ = app.update(Message::PatternChanged(
+            PatternField::EpisodeFile,
+            "S%Season%E%Episode% - %Title%.%FileExtension%".to_owned(),
+        ));
+
+        let changes = plan_for(&app);
+
+        assert_eq!(changes[0].new_name(), Some("S01E04 - Firefly.mkv"));
+    }
+
+    #[test]
+    fn restoring_the_defaults_undoes_every_edited_pattern() {
+        let mut app = AppModel::for_test();
+
+        for field in PatternField::ALL {
+            let _ = app.update(Message::PatternChanged(field, "%Title%".to_owned()));
+        }
+        assert!(app.patterns_are_customized());
+
+        let _ = app.update(Message::PatternsReset);
+
+        assert!(!app.patterns_are_customized());
+        assert_eq!(app.patterns(), Patterns::default());
+    }
+
+    #[test]
+    fn a_pattern_left_untouched_is_not_counted_as_customized() {
+        let app = AppModel::for_test();
+
+        assert!(!app.patterns_are_customized());
+        assert_eq!(app.patterns(), Patterns::default());
+    }
+
+    #[test]
+    fn the_settings_page_builds_in_both_states() {
+        let mut app = AppModel::for_test();
+
+        // With defaults, the reset button is disabled; with an edit, enabled.
+        let _ = app.settings_page();
+
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title%.%FileExtension%.bak".to_owned(),
+        ));
+        let _ = app.settings_page();
+    }
+
+    #[test]
+    fn every_pattern_field_reads_and_writes_its_own_slot() {
+        // Guards against two variants pointing at the same config field.
+        let mut config = Config::default();
+
+        for (index, field) in PatternField::ALL.iter().enumerate() {
+            field.set(&mut config, format!("pattern {index}"));
+        }
+
+        for (index, field) in PatternField::ALL.iter().enumerate() {
+            assert_eq!(field.get(&config), format!("pattern {index}"));
+            assert_ne!(field.label(), "");
+            assert_ne!(field.default_pattern(), "");
+        }
+    }
+
+    // ---------- the library keeps up with a rename ----------
+
+    #[test]
+    fn a_rename_updates_the_row_and_keeps_its_tick() {
+        let scratch = MetaScratch::new("app-rename-refresh");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_rename_files(true);
+
+        let before = app.checked_paths().remove(0);
+        app.scan_root = before.parent().map(std::path::Path::to_path_buf);
+        let changes = plan_for(&app);
+        let outcomes = metadata::apply(&changes, &app.edit);
+        let report = metadata::summarize(&outcomes);
+        assert_eq!(report.renamed.len(), 1, "the file should have moved");
+
+        let after = report.renamed[0].1.clone();
+        let _ = app.update(Message::WriteFinished(Box::new(report)));
+
+        // The grid must not still be showing a name that no longer exists.
+        let names: Vec<&str> = app
+            .files
+            .iter()
+            .map(|file| file.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["Blade Runner.mkv"]);
+
+        // And the tick must have followed the file, not been left on a path
+        // that is now gone.
+        assert!(!app.checked.contains(&before), "the old path is stale");
+        assert!(app.checked.contains(&after), "the tick should have moved");
+
+        // The tick box is the row's own flag, so the rebuilt row has to carry
+        // it or the grid would show the file as untouched.
+        let entity = app.entity_named("Blade Runner.mkv");
+        let row = app.table.item(entity).expect("the renamed row");
+        assert!(row.checked, "the row should still look ticked");
+    }
+
+    #[test]
+    fn a_rename_is_adopted_even_with_no_folder_to_rescan() {
+        // `adopt_renames` has to stand on its own: the rescan is a correction,
+        // not the thing that makes the grid right.
+        let mut app = loaded(&["raw_t00.mkv"]);
+        let before = app.entity_named("raw_t00.mkv");
+        let _ = app.update(Message::RowToggled(before));
+        let old = PathBuf::from(ROOT).join("raw_t00.mkv");
+        let new = PathBuf::from(ROOT).join("Firefly - S01 - E01.mkv");
+
+        app.adopt_renames(&[(old.clone(), new.clone())]);
+
+        assert_eq!(app.files[0].file_name, "Firefly - S01 - E01.mkv");
+        assert_eq!(app.files[0].path, new);
+        assert!(!app.checked.contains(&old));
+        assert!(app.checked.contains(&new));
+    }
+
+    #[test]
+    fn adopting_nothing_leaves_the_library_alone() {
+        let mut app = loaded(&["a.mp4"]);
+        let before = app.files.clone();
+
+        app.adopt_renames(&[]);
+
+        assert_eq!(app.files, before);
+    }
+
+    #[test]
+    fn a_rename_of_a_file_that_was_not_ticked_moves_no_tick() {
+        let mut app = loaded(&["a.mp4", "b.mkv"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+
+        let old = PathBuf::from(ROOT).join("b.mkv");
+        let new = PathBuf::from(ROOT).join("Renamed.mkv");
+        app.adopt_renames(&[(old, new.clone())]);
+
+        assert!(
+            !app.checked.contains(&new),
+            "an unticked file stays unticked"
+        );
+        assert_eq!(app.checked.len(), 1);
+    }
+
+    #[test]
+    fn a_finished_write_rescans_so_the_grid_matches_the_disk() {
+        let mut app = loaded(&["a.mp4"]);
+        let report = WriteReport {
+            written: 1,
+            ..WriteReport::default()
+        };
+
+        let _ = app.update(Message::WriteFinished(Box::new(report)));
+
+        // A write changes modification times even when nothing is renamed, so
+        // the grid is only honest after another look at the folder.
+        assert!(app.scanning, "a write should trigger a rescan");
+        assert!(matches!(app.modal, Some(Modal::Report(_))));
+    }
+
+    #[test]
+    fn a_write_that_changed_nothing_does_not_rescan() {
+        let mut app = loaded(&["a.mp4"]);
+
+        let _ = app.update(Message::WriteFinished(Box::default()));
+
+        assert!(!app.scanning, "there is nothing to look at again");
+        assert!(matches!(app.modal, Some(Modal::Report(_))));
     }
 }

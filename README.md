@@ -19,9 +19,14 @@ Early. The application currently covers the library side of the workflow:
 - Rescan on demand (`F5`)
 - Quit from the File menu or with `Ctrl+Q`
 - Enter a title, a year and a genre in a collapsible editor panel
+- Number a ticked selection as a series: set the season and the episode to start
+  from, and each file gets the next episode number
+- Rename files to match the title being written
+- Adjust the naming patterns in Settings
 - Write those values to the ticked MP4 and MKV files, after a confirmation that
-  shows what each file holds now
-- Remember the last folder and the recursion preference between runs
+  shows what each file holds now and what it will be called
+- Remember the last folder, the recursion preference and the naming patterns
+  between runs
 
 ## Writing metadata
 
@@ -51,6 +56,68 @@ the file has at the front, the container is rebuilt with room made.
 Other scanned types (`.avi`, `.mov`, `.ts`) are listed and can be ticked, but
 cannot be written; the editor panel says so before you press **Update**.
 
+## Series sequencing
+
+Turn on **Sequence as series**, set the season and the episode to start from,
+and the ticked files are numbered one after another in the order they are
+listed. Ten files starting at episode 1 become E01 to E10; starting at 7 gives
+E07 to E16, which is what you want after ripping the back half of a season. The
+panel spells the range out before you commit to it.
+
+Season and episode numbers are zero-padded to two digits so that a directory
+listing sorts `01, 02, … 10` instead of `1, 10, 2`. Season 0 is accepted, since
+media servers use it for specials. Files this application cannot edit take no
+episode number, so an `.avi` sitting in the middle of a season does not leave a
+gap in the numbering.
+
+## Renaming
+
+**Rename files to match** is a separate switch, off by default, so you can retag
+without moving anything. When it is on, each file is renamed from the same
+values being written to it.
+
+A rename never overwrites. Every collision is caught *before* anything is
+written and shown in the confirmation:
+
+- two ticked files that want the same name — which is what renaming a whole
+  selection without sequencing would do
+- a name already taken by a file you did not tick
+- a title that cannot become a file name at all
+
+The extension is part of the name and is always kept, so an `.mkv` and an `.mp4`
+rip of the same film live happily side by side.
+
+The grid updates itself once a write finishes — renamed files show their new
+names straight away and keep their ticks, and modification times are refreshed
+even when nothing was renamed. You should never need to rescan by hand to see
+what just happened.
+
+Punctuation that is legal in a tag but not in a file name is cleaned up for the
+file only: `Face/Off: The Movie` is written to the metadata exactly as typed and
+lands on disk as `Face Off The Movie.mkv`. Characters forbidden on Windows are
+removed as well as those forbidden on Linux, because these files usually end up
+being read over a network share.
+
+## Naming patterns
+
+Four patterns live in **Settings**, and each can be edited:
+
+| Pattern | Default |
+| --- | --- |
+| Film title | `%Title%` |
+| Episode title | `%Title% - S%Season% - E%Episode%` |
+| Film file name | `%Title%.%FileExtension%` |
+| Episode file name | `%Title% - S%Season% - E%Episode%.%FileExtension%` |
+
+The tokens are `%Title%`, `%Season%`, `%Episode%` and `%FileExtension%`, and
+their case does not matter. Rearranging them is enough to match another
+convention — `S%Season%E%Episode% - %Title%.%FileExtension%` produces
+`S01E02 - Firefly.mkv`.
+
+A token that is not recognized is left in the name as written, so a typo shows
+up in the confirmation rather than quietly disappearing. A pattern left empty
+falls back to its default. **Restore defaults** puts all four back.
+
 ## Supported file types
 
 Scans pick up `.mp4`, `.mkv`, `.m4v`, `.avi`, `.mov`, `.webm` and `.ts` by
@@ -63,10 +130,11 @@ cannot hang a scan.
 
 ## Roadmap
 
-- Add season, episode and collection fields, with episode sequencing
-- Rename files to a consistent pattern derived from the metadata
+- Collection fields, for box sets and film series
 - Show each file's existing metadata in the grid, not only in the confirmation
-- A settings page for the scanned extensions and naming patterns
+- A settings page section for the scanned extensions
+- Resolve a rename chain (shifting `E01` onto an `E02` that is itself moving)
+  instead of refusing it
 
 ### A note on the Matroska backend
 

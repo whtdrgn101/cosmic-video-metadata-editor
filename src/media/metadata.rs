@@ -11,6 +11,7 @@
 //! files being edited are the author's media library, and a half-written
 //! container is worse than an unchanged one.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use super::Genre;
 use super::edit::EditFields;
 use super::mkv::MkvIo;
 use super::mp4::Mp4Io;
+use super::naming::{self, Patterns};
 
 /// The suffix given to the working copy a write is staged in.
 const TEMP_SUFFIX: &str = "vme-tmp";
@@ -83,6 +85,11 @@ pub struct WriteReport {
     pub written: usize,
     /// The files that could not be written, each with the reason.
     pub failures: Vec<(String, MetadataError)>,
+    /// Every file that moved, as it was and as it now is.
+    ///
+    /// The caller needs this to keep its own view of the library honest: the
+    /// grid and the ticks are both keyed by path.
+    pub renamed: Vec<(PathBuf, PathBuf)>,
 }
 
 impl WriteReport {
@@ -103,17 +110,31 @@ impl WriteReport {
 /// is shown beside the list the user ticked the files in.
 pub fn summarize(outcomes: &[WriteOutcome]) -> WriteReport {
     let mut report = WriteReport::default();
-    for (path, outcome) in outcomes {
-        match outcome {
-            Ok(()) => report.written += 1,
+
+    for outcome in outcomes {
+        match &outcome.result {
+            Ok(()) => {
+                report.written += 1;
+
+                // Only a rename that actually happened is reported, so a
+                // caller never moves its own bookkeeping for a write that
+                // failed half way.
+                if let Some(destination) = &outcome.renamed_to {
+                    report
+                        .renamed
+                        .push((outcome.path.clone(), destination.clone()));
+                }
+            }
             Err(error) => {
-                let name = path
+                let name = outcome
+                    .path
                     .file_name()
                     .map_or_default(|name| name.to_string_lossy().into_owned());
                 report.failures.push((name, error.clone()));
             }
         }
     }
+
     report
 }
 
@@ -204,23 +225,64 @@ fn extension_of(path: &Path) -> String {
         .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
+/// Why a file cannot be given the name its pattern produced.
+///
+/// Every one of these is caught while planning, so the preview can show the
+/// reason and the file can be skipped rather than attempted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NameProblem {
+    /// The expanded pattern is not usable as a file name.
+    Unusable(String),
+    /// Another file in this same selection wants that name.
+    Duplicate(String),
+    /// A file outside this selection already has that name.
+    Taken(String),
+}
+
+impl NameProblem {
+    /// The name that caused the problem, for the message shown to the user.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Unusable(name) | Self::Duplicate(name) | Self::Taken(name) => name,
+        }
+    }
+}
+
 /// What writing the editor's values to one file would do.
+///
+/// This is the whole description of the change: the title has already been
+/// composed from the pattern and the episode number already assigned, so
+/// applying the plan cannot produce anything the preview did not show.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedChange {
     /// The file the change applies to.
     pub path: PathBuf,
     /// The tags the file holds now, or why they could not be read.
     pub current: Result<MediaTags, MetadataError>,
+    /// The title that will be written, composed from the title pattern.
+    ///
+    /// `None` leaves the file's existing title alone.
+    pub new_title: Option<String>,
+    /// The name the file will be renamed to, when that differs from its own.
+    pub rename_to: Option<String>,
+    /// Why this file cannot be renamed, when renaming was asked for.
+    pub problem: Option<NameProblem>,
 }
 
 impl PlannedChange {
     /// Whether this file can be written at all.
     ///
-    /// A file whose tags cannot even be read is reported in the preview rather
-    /// than attempted, so the user is not told a write will happen that will
-    /// not.
+    /// A file whose tags cannot even be read, or whose new name is unusable or
+    /// already taken, is reported in the preview rather than attempted, so the
+    /// user is not told a write will happen that will not.
     pub fn is_writable(&self) -> bool {
-        self.current.is_ok()
+        self.current.is_ok() && self.problem.is_none()
+    }
+
+    /// The name this file will end up with, for display.
+    pub fn new_name(&self) -> Option<&str> {
+        self.rename_to.as_deref()
     }
 
     /// The file's name, for display.
@@ -231,34 +293,248 @@ impl PlannedChange {
     }
 }
 
-/// Read the current tags of every path, so the user can be shown what a write
-/// would change before it happens.
+/// Read the current tags of every path and work out what each file becomes,
+/// so the user can be shown the whole change before any of it happens.
+///
+/// `paths` order is what drives episode numbering: the first path gets the
+/// starting episode, the next the one after it. Pass them in the order the
+/// user sees them.
 ///
 /// Blocking: call it off the user interface thread.
-pub fn plan(paths: &[PathBuf]) -> Vec<PlannedChange> {
-    paths
+pub fn plan(paths: &[PathBuf], fields: &EditFields, patterns: &Patterns) -> Vec<PlannedChange> {
+    // Read first, then number. A file whose tags cannot be read is not going
+    // to be written, so it must not consume an episode number and leave a gap
+    // in the middle of a season.
+    let mut changes: Vec<PlannedChange> = paths
         .iter()
         .map(|path| PlannedChange {
             path: path.clone(),
             current: read(path),
+            new_title: None,
+            rename_to: None,
+            problem: None,
         })
-        .collect()
+        .collect();
+
+    let mut offset = 0;
+    for change in &mut changes {
+        if change.current.is_err() {
+            continue;
+        }
+
+        let (new_title, rename_to, problem) = compose(&change.path, offset, fields, patterns);
+        change.new_title = new_title;
+        change.rename_to = rename_to;
+        change.problem = problem;
+        offset += 1;
+    }
+
+    flag_name_clashes(&mut changes, paths);
+    changes
 }
 
-/// The result of writing to one file.
-pub type WriteOutcome = (PathBuf, Result<(), MetadataError>);
+/// The title to write, the name to rename to, and any reason it cannot be.
+fn compose(
+    path: &Path,
+    offset: usize,
+    fields: &EditFields,
+    patterns: &Patterns,
+) -> (Option<String>, Option<String>, Option<NameProblem>) {
+    let episodic = fields.is_episodic();
+    let season = fields.season().filter(|_| episodic);
+    let episode = fields.episode_at(offset);
 
-/// Write `fields` to every path, reporting each file's outcome separately.
+    let Some(typed) = fields.title() else {
+        // Nothing to compose from: other fields may still be written, and
+        // renaming is already blocked by `EditFields::title_is_required`.
+        return (None, None, None);
+    };
+
+    // The metadata title keeps the title as typed: a colon is perfectly fine
+    // inside a tag, and only a file name has to be sanitized.
+    let new_title = naming::render(
+        patterns.title_pattern(episodic),
+        &naming::Values {
+            title: typed,
+            season,
+            episode,
+            extension: &extension_of(path),
+        },
+    );
+    let new_title = (!new_title.trim().is_empty()).then_some(new_title);
+
+    if !fields.rename_files {
+        return (new_title, None, None);
+    }
+
+    let Some(safe_title) = naming::sanitize_title(typed) else {
+        return (
+            new_title,
+            None,
+            Some(NameProblem::Unusable(typed.to_owned())),
+        );
+    };
+
+    let rendered = naming::render(
+        patterns.file_pattern(episodic),
+        &naming::Values {
+            title: &safe_title,
+            season,
+            episode,
+            extension: &extension_of(path),
+        },
+    );
+
+    if !naming::is_safe_file_name(&rendered) {
+        return (new_title, None, Some(NameProblem::Unusable(rendered)));
+    }
+
+    // A file already correctly named is not a rename, so re-running the same
+    // operation is a no-op rather than a reported conflict.
+    let unchanged = path
+        .file_name()
+        .is_some_and(|current| current.to_string_lossy() == rendered);
+
+    (new_title, (!unchanged).then_some(rendered), None)
+}
+
+/// Mark every planned rename that two files would both claim, or that a file
+/// outside the selection already holds.
+///
+/// Both are refused rather than resolved. Renaming `E01` to `E02` while `E02`
+/// is itself being renamed would need an ordered, temp-file dance to be safe,
+/// and quietly overwriting one of the user's rips is not an option.
+fn flag_name_clashes(changes: &mut [PlannedChange], paths: &[PathBuf]) {
+    let mut claimed: HashMap<PathBuf, usize> = HashMap::new();
+    let sources: HashSet<&PathBuf> = paths.iter().collect();
+    let mut problems: Vec<(usize, NameProblem)> = Vec::new();
+
+    for (index, change) in changes.iter().enumerate() {
+        let Some(name) = change.rename_to.as_deref() else {
+            continue;
+        };
+        let Some(parent) = change.path.parent() else {
+            continue;
+        };
+        let target = parent.join(name);
+
+        if let Some(first) = claimed.insert(target.clone(), index) {
+            // Report both files: the user has to see every name in the clash,
+            // not only the second one to ask for it.
+            problems.push((first, NameProblem::Duplicate(name.to_owned())));
+            problems.push((index, NameProblem::Duplicate(name.to_owned())));
+            continue;
+        }
+
+        if target.exists() && !sources.contains(&target) {
+            problems.push((index, NameProblem::Taken(name.to_owned())));
+        }
+    }
+
+    for (index, problem) in problems {
+        if let Some(change) = changes.get_mut(index) {
+            change.problem = Some(problem);
+        }
+    }
+}
+
+/// What happened to one file.
+///
+/// A tuple of path and result used to be enough. It is not any more: a write
+/// may move the file, and the caller has to learn the new path or its view of
+/// the library silently goes stale.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WriteOutcome {
+    /// The file as it was when the plan was made.
+    pub path: PathBuf,
+    /// Where the file ended up, when the write renamed it.
+    pub renamed_to: Option<PathBuf>,
+    /// Whether the write succeeded.
+    pub result: Result<(), MetadataError>,
+}
+
+/// Carry out a confirmed plan, reporting each file's outcome separately.
+///
+/// The plan is the instruction, not a hint: the title written and the name
+/// given are the ones [`plan`] already worked out, so what happens is exactly
+/// what the user confirmed. Changes that are not writable are skipped, since
+/// the preview already told the user why.
 ///
 /// One file failing does not stop the rest: a bulk edit over a season should
 /// not abandon nine episodes because one is read-only.
 ///
 /// Blocking: call it off the user interface thread.
-pub fn apply(paths: &[PathBuf], fields: &EditFields) -> Vec<WriteOutcome> {
-    paths
+pub fn apply(changes: &[PlannedChange], fields: &EditFields) -> Vec<WriteOutcome> {
+    changes
         .iter()
-        .map(|path| (path.clone(), write(path, fields)))
+        .filter(|change| change.is_writable())
+        .map(|change| {
+            let result = apply_one(change, fields);
+
+            // A rename is only claimed once it has happened, which is why the
+            // destination is read back from the outcome and not from the plan.
+            let renamed_to = match (&result, change.rename_to.as_deref()) {
+                (Ok(()), Some(name)) => destination_of(&change.path, name),
+                _ => None,
+            };
+
+            WriteOutcome {
+                path: change.path.clone(),
+                renamed_to,
+                result,
+            }
+        })
         .collect()
+}
+
+/// Where renaming `path` to `new_name` puts it.
+fn destination_of(path: &Path, new_name: &str) -> Option<PathBuf> {
+    Some(path.parent()?.join(new_name))
+}
+
+/// Write one file's tags and then, if asked, rename it.
+///
+/// Tags first: that write is staged and atomic, and it is the one most likely
+/// to be refused. Failing there leaves the file's name untouched, which is a
+/// far less confusing state to recover from than a renamed file with stale
+/// metadata.
+fn apply_one(change: &PlannedChange, fields: &EditFields) -> Result<(), MetadataError> {
+    let mut per_file = fields.clone();
+
+    // The typed title was only ever the input to the pattern; the composed
+    // title is what belongs in the file. An absent one leaves the tag alone.
+    per_file.title = change.new_title.clone().unwrap_or_default();
+
+    write(&change.path, &per_file)?;
+
+    match change.rename_to.as_deref() {
+        Some(name) => rename(&change.path, name),
+        None => Ok(()),
+    }
+}
+
+/// Rename a file within its own directory.
+///
+/// The existence check is a last guard against a file that appeared since the
+/// plan was built. It cannot close the race completely, but it does mean that
+/// winning the race is the only way to lose data, rather than the usual way.
+fn rename(path: &Path, new_name: &str) -> Result<(), MetadataError> {
+    let Some(parent) = path.parent() else {
+        return Err(MetadataError::Refused(new_name.to_owned()));
+    };
+
+    let target = parent.join(new_name);
+    if target == path {
+        return Ok(());
+    }
+
+    if target.exists() {
+        return Err(MetadataError::Refused(new_name.to_owned()));
+    }
+
+    std::fs::rename(path, &target)?;
+
+    Ok(())
 }
 
 /// Stage a write in a sibling temporary file and rename it over the original.
@@ -588,15 +864,24 @@ mod tests {
 
     // ---------- reporting ----------
 
+    /// An outcome for a file that was written and not moved.
+    fn wrote(path: &str, result: Result<(), MetadataError>) -> WriteOutcome {
+        WriteOutcome {
+            path: PathBuf::from(path),
+            renamed_to: None,
+            result,
+        }
+    }
+
     #[test]
     fn a_report_counts_successes_and_keeps_each_failure_by_name() {
-        let outcomes: Vec<WriteOutcome> = vec![
-            (PathBuf::from("/media/a.mkv"), Ok(())),
-            (
-                PathBuf::from("/media/b.mkv"),
+        let outcomes = vec![
+            wrote("/media/a.mkv", Ok(())),
+            wrote(
+                "/media/b.mkv",
                 Err(MetadataError::Refused("no room".to_owned())),
             ),
-            (PathBuf::from("/media/c.mp4"), Ok(())),
+            wrote("/media/c.mp4", Ok(())),
         ];
 
         let report = summarize(&outcomes);
@@ -610,7 +895,7 @@ mod tests {
 
     #[test]
     fn a_report_of_only_successes_is_clean() {
-        let outcomes: Vec<WriteOutcome> = vec![(PathBuf::from("/media/a.mkv"), Ok(()))];
+        let outcomes = vec![wrote("/media/a.mkv", Ok(()))];
         let report = summarize(&outcomes);
 
         assert!(report.is_clean());
@@ -744,7 +1029,11 @@ mod tests {
         let mkv = scratch.copy_in("sample.mkv");
         let mp4 = scratch.copy_in("sample.mp4");
 
-        let changes = plan(&[mkv.clone(), mp4.clone()]);
+        let changes = plan(
+            &[mkv.clone(), mp4.clone()],
+            &all_fields(),
+            &Patterns::default(),
+        );
 
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().all(PlannedChange::is_writable));
@@ -759,7 +1048,7 @@ mod tests {
         let unsupported = scratch.path("home-movie.avi");
         let missing = scratch.path("gone.mkv");
 
-        let changes = plan(&[unsupported, missing]);
+        let changes = plan(&[unsupported, missing], &all_fields(), &Patterns::default());
 
         assert!(changes.iter().all(|change| !change.is_writable()));
         assert!(matches!(
@@ -771,7 +1060,7 @@ mod tests {
 
     #[test]
     fn a_plan_of_nothing_is_empty() {
-        let changes = plan(&[]);
+        let changes = plan(&[], &all_fields(), &Patterns::default());
         assert!(changes.is_empty(), "{changes:?}");
     }
 
@@ -782,12 +1071,28 @@ mod tests {
         let bad = scratch.path("home-movie.avi");
         let also_good = scratch.copy_in("sample.mp4");
 
-        let outcomes = apply(&[good.clone(), bad, also_good.clone()], &all_fields());
+        // Hand-built: planning would mark the unsupported file unwritable and
+        // skip it, so claiming it was readable is the only way to reach the
+        // failure inside `apply` and prove it does not abandon the rest.
+        let changes = vec![
+            pretend_readable(&good, Some("Blade Runner")),
+            pretend_readable(&bad, Some("Blade Runner")),
+            pretend_readable(&also_good, Some("Blade Runner")),
+        ];
+
+        let outcomes = apply(&changes, &all_fields());
 
         assert_eq!(outcomes.len(), 3);
-        assert_eq!(outcomes[0].1, Ok(()));
-        assert!(outcomes[1].1.is_err(), "the unsupported file should fail");
-        assert_eq!(outcomes[2].1, Ok(()), "a failure must not stop the rest");
+        assert_eq!(outcomes[0].result, Ok(()));
+        assert!(
+            outcomes[1].result.is_err(),
+            "the unsupported file should fail"
+        );
+        assert_eq!(
+            outcomes[2].result,
+            Ok(()),
+            "a failure must not stop the rest"
+        );
 
         for path in [good, also_good] {
             let tags = read(&path).expect("read back");
@@ -799,5 +1104,422 @@ mod tests {
     fn applying_nothing_writes_nothing() {
         let outcomes = apply(&[], &all_fields());
         assert!(outcomes.is_empty(), "{outcomes:?}");
+    }
+
+    #[test]
+    fn a_change_the_preview_refused_is_never_attempted() {
+        let scratch = Scratch::new("apply-skips-refused");
+        let path = scratch.copy_in("sample.mkv");
+
+        let mut change = pretend_readable(&path, Some("Blade Runner"));
+        change.problem = Some(NameProblem::Taken("taken.mkv".to_owned()));
+
+        let outcomes = apply(&[change], &all_fields());
+
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(read(&path).expect("read back").title, None);
+    }
+
+    // ---------- series sequencing ----------
+
+    /// Fields that sequence a season starting at a given episode.
+    fn series_fields(title: &str, season: &str, episode: &str) -> EditFields {
+        let mut fields = EditFields::default();
+        fields.set_title(title);
+        fields.set_sequence_as_series(true);
+        fields.set_season(season);
+        fields.set_episode(episode);
+        fields
+    }
+
+    /// A change claiming `path` was readable, so `apply` will attempt it.
+    fn pretend_readable(path: &Path, title: Option<&str>) -> PlannedChange {
+        PlannedChange {
+            path: path.to_owned(),
+            current: Ok(MediaTags::default()),
+            new_title: title.map(str::to_owned),
+            rename_to: None,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn a_sequence_numbers_the_files_in_the_order_given() {
+        let scratch = Scratch::new("sequence-order");
+        let first = scratch.copy_in("sample.mkv");
+        let second = scratch.copy_in("sample.mp4");
+
+        let changes = plan(
+            &[first, second],
+            &series_fields("Firefly", "1", "1"),
+            &Patterns::default(),
+        );
+
+        assert_eq!(changes[0].new_title.as_deref(), Some("Firefly - S01 - E01"));
+        assert_eq!(changes[1].new_title.as_deref(), Some("Firefly - S01 - E02"));
+    }
+
+    #[test]
+    fn a_sequence_can_start_part_way_through_a_season() {
+        let scratch = Scratch::new("sequence-offset");
+        let only = scratch.copy_in("sample.mkv");
+
+        let changes = plan(
+            std::slice::from_ref(&only),
+            &series_fields("Firefly", "2", "9"),
+            &Patterns::default(),
+        );
+
+        assert_eq!(changes[0].new_title.as_deref(), Some("Firefly - S02 - E09"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_consume_an_episode_number() {
+        let scratch = Scratch::new("sequence-gap");
+        let first = scratch.copy_in("sample.mkv");
+        let unsupported = scratch.path("home-movie.avi");
+        let second = scratch.copy_in("sample.mp4");
+
+        let changes = plan(
+            &[first, unsupported, second],
+            &series_fields("Firefly", "1", "1"),
+            &Patterns::default(),
+        );
+
+        assert_eq!(changes[0].new_title.as_deref(), Some("Firefly - S01 - E01"));
+        assert_eq!(changes[1].new_title, None, "skipped files take no number");
+        assert_eq!(
+            changes[2].new_title.as_deref(),
+            Some("Firefly - S01 - E02"),
+            "the episode numbers must not leave a gap"
+        );
+    }
+
+    #[test]
+    fn the_composed_episode_title_is_what_reaches_the_file() {
+        let scratch = Scratch::new("sequence-write");
+        let first = scratch.copy_in("sample.mkv");
+        let second = scratch.copy_in("sample.mp4");
+        let fields = series_fields("Firefly", "1", "1");
+
+        let changes = plan(
+            &[first.clone(), second.clone()],
+            &fields,
+            &Patterns::default(),
+        );
+        let outcomes = apply(&changes, &fields);
+
+        assert!(
+            outcomes.iter().all(|outcome| outcome.result.is_ok()),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            read(&first).expect("read back").title.as_deref(),
+            Some("Firefly - S01 - E01")
+        );
+        assert_eq!(
+            read(&second).expect("read back").title.as_deref(),
+            Some("Firefly - S01 - E02")
+        );
+    }
+
+    #[test]
+    fn without_sequencing_the_title_is_written_as_typed() {
+        let scratch = Scratch::new("no-sequence");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = all_fields();
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        let outcomes = apply(&changes, &fields);
+
+        assert!(
+            outcomes.iter().all(|outcome| outcome.result.is_ok()),
+            "{outcomes:?}"
+        );
+        assert_eq!(changes[0].rename_to, None, "renaming was not asked for");
+        assert_eq!(
+            read(&path).expect("read back").title.as_deref(),
+            Some("Blade Runner")
+        );
+    }
+
+    #[test]
+    fn a_configured_pattern_changes_the_composed_title() {
+        let scratch = Scratch::new("sequence-pattern");
+        let path = scratch.copy_in("sample.mkv");
+
+        let patterns = Patterns {
+            episode_title: "S%Season%E%Episode% %Title%".to_owned(),
+            ..Patterns::default()
+        };
+        let changes = plan(
+            std::slice::from_ref(&path),
+            &series_fields("Firefly", "1", "3"),
+            &patterns,
+        );
+
+        assert_eq!(changes[0].new_title.as_deref(), Some("S01E03 Firefly"));
+    }
+
+    // ---------- renaming ----------
+
+    /// Fields that rename as well as retag.
+    fn renaming_fields(title: &str) -> EditFields {
+        let mut fields = EditFields::default();
+        fields.set_title(title);
+        fields.set_rename_files(true);
+        fields
+    }
+
+    #[test]
+    fn renaming_moves_the_file_and_keeps_its_extension() {
+        let scratch = Scratch::new("rename-movie");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = renaming_fields("Blade Runner");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        assert_eq!(changes[0].new_name(), Some("Blade Runner.mkv"));
+
+        let outcomes = apply(&changes, &fields);
+        assert_eq!(outcomes[0].result, Ok(()));
+
+        let renamed = scratch.path("Blade Runner.mkv");
+        assert!(renamed.is_file(), "the new name should exist");
+        assert!(!path.exists(), "the old name should be gone");
+        assert_eq!(
+            read(&renamed).expect("read back").title.as_deref(),
+            Some("Blade Runner")
+        );
+    }
+
+    #[test]
+    fn a_sequenced_rename_numbers_each_file() {
+        let scratch = Scratch::new("rename-series");
+        let first = scratch.copy_in("sample.mkv");
+        let second = scratch.copy_in("sample.mp4");
+
+        let mut fields = series_fields("Firefly", "1", "1");
+        fields.set_rename_files(true);
+
+        let changes = plan(&[first, second], &fields, &Patterns::default());
+        assert_eq!(changes[0].new_name(), Some("Firefly - S01 - E01.mkv"));
+        assert_eq!(changes[1].new_name(), Some("Firefly - S01 - E02.mp4"));
+
+        let outcomes = apply(&changes, &fields);
+
+        assert!(
+            outcomes.iter().all(|outcome| outcome.result.is_ok()),
+            "{outcomes:?}"
+        );
+        assert!(scratch.path("Firefly - S01 - E01.mkv").is_file());
+        assert!(scratch.path("Firefly - S01 - E02.mp4").is_file());
+    }
+
+    #[test]
+    fn a_title_that_is_illegal_in_a_name_is_cleaned_for_the_file_only() {
+        let scratch = Scratch::new("rename-sanitize");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = renaming_fields("Face/Off: The Movie");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        // The tag keeps the punctuation; only the file name loses it.
+        assert_eq!(changes[0].new_title.as_deref(), Some("Face/Off: The Movie"));
+        assert_eq!(changes[0].new_name(), Some("Face Off The Movie.mkv"));
+
+        let outcomes = apply(&changes, &fields);
+        assert_eq!(outcomes[0].result, Ok(()));
+
+        let renamed = scratch.path("Face Off The Movie.mkv");
+        assert!(renamed.is_file());
+        assert_eq!(
+            read(&renamed).expect("read back").title.as_deref(),
+            Some("Face/Off: The Movie")
+        );
+    }
+
+    #[test]
+    fn a_file_already_correctly_named_is_not_renamed() {
+        let scratch = Scratch::new("rename-noop");
+        let original = scratch.copy_in("sample.mkv");
+        let path = scratch.path("Blade Runner.mkv");
+        fs::rename(&original, &path).expect("stage the file under its final name");
+
+        let fields = renaming_fields("Blade Runner");
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert_eq!(changes[0].rename_to, None, "no rename is needed");
+        assert!(changes[0].is_writable());
+
+        let outcomes = apply(&changes, &fields);
+        assert_eq!(outcomes[0].result, Ok(()));
+        assert!(path.is_file(), "the file must still be there");
+    }
+
+    #[test]
+    fn two_files_wanting_one_name_are_both_refused() {
+        let scratch = Scratch::new("rename-duplicate");
+        let first = scratch.copy_in("sample.mkv");
+        let second = scratch.path("other.mkv");
+        fs::copy(&first, &second).expect("a second file in the same folder");
+
+        // Renaming without sequencing gives every file the same name, which
+        // would silently destroy all but one of them.
+        let fields = renaming_fields("Blade Runner");
+        let changes = plan(
+            &[first.clone(), second.clone()],
+            &fields,
+            &Patterns::default(),
+        );
+
+        assert!(
+            changes.iter().all(|change| !change.is_writable()),
+            "both halves of a clash must be reported, not just the second"
+        );
+        for change in &changes {
+            assert!(matches!(change.problem, Some(NameProblem::Duplicate(_))));
+        }
+
+        let outcomes = apply(&changes, &fields);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(first.is_file() && second.is_file(), "nothing may be lost");
+    }
+
+    #[test]
+    fn renaming_onto_a_file_that_is_not_in_the_selection_is_refused() {
+        let scratch = Scratch::new("rename-taken");
+        let path = scratch.copy_in("sample.mkv");
+        let occupied = scratch.path("Blade Runner.mkv");
+        fs::write(&occupied, b"not a video, but it is in the way").expect("occupy the name");
+
+        let fields = renaming_fields("Blade Runner");
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert!(!changes[0].is_writable());
+        assert!(matches!(changes[0].problem, Some(NameProblem::Taken(_))));
+
+        let outcomes = apply(&changes, &fields);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(
+            fs::read(&occupied).expect("still there"),
+            b"not a video, but it is in the way",
+            "an existing file must never be overwritten by a rename"
+        );
+    }
+
+    #[test]
+    fn a_title_that_sanitizes_away_entirely_is_refused() {
+        let scratch = Scratch::new("rename-unusable");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = renaming_fields("///");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert!(!changes[0].is_writable());
+        assert!(matches!(changes[0].problem, Some(NameProblem::Unusable(_))));
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn a_pattern_that_points_outside_the_folder_is_refused() {
+        let scratch = Scratch::new("rename-escape");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = renaming_fields("Blade Runner");
+
+        let patterns = Patterns {
+            movie_file: "../%Title%.%FileExtension%".to_owned(),
+            ..Patterns::default()
+        };
+        let changes = plan(std::slice::from_ref(&path), &fields, &patterns);
+
+        assert!(
+            !changes[0].is_writable(),
+            "a pattern must not move a file out"
+        );
+        assert!(matches!(changes[0].problem, Some(NameProblem::Unusable(_))));
+        assert_eq!(scratch.entry_count(), 1, "nothing may be written anywhere");
+    }
+
+    #[test]
+    fn a_name_problem_carries_the_name_that_caused_it() {
+        assert_eq!(NameProblem::Unusable("a.mkv".to_owned()).name(), "a.mkv");
+        assert_eq!(NameProblem::Duplicate("b.mkv".to_owned()).name(), "b.mkv");
+        assert_eq!(NameProblem::Taken("c.mkv".to_owned()).name(), "c.mkv");
+    }
+
+    #[test]
+    fn a_report_carries_the_renames_so_the_caller_can_follow_them() {
+        let outcomes = vec![
+            WriteOutcome {
+                path: PathBuf::from("/media/raw_t00.mkv"),
+                renamed_to: Some(PathBuf::from("/media/Firefly - S01 - E01.mkv")),
+                result: Ok(()),
+            },
+            wrote("/media/already-named.mkv", Ok(())),
+        ];
+
+        let report = summarize(&outcomes);
+
+        assert_eq!(report.written, 2);
+        assert_eq!(
+            report.renamed,
+            [(
+                PathBuf::from("/media/raw_t00.mkv"),
+                PathBuf::from("/media/Firefly - S01 - E01.mkv"),
+            )],
+            "only the file that moved should be listed"
+        );
+    }
+
+    #[test]
+    fn a_rename_that_failed_is_never_reported_as_having_happened() {
+        let outcomes = vec![WriteOutcome {
+            path: PathBuf::from("/media/raw_t00.mkv"),
+            renamed_to: None,
+            result: Err(MetadataError::Refused("no room".to_owned())),
+        }];
+
+        let report = summarize(&outcomes);
+
+        assert_eq!(report.written, 0);
+        assert_eq!(report.renamed, [], "a failed write moved nothing");
+    }
+
+    #[test]
+    fn applying_a_rename_reports_where_the_file_went() {
+        let scratch = Scratch::new("outcome-rename");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = renaming_fields("Blade Runner");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        let outcomes = apply(&changes, &fields);
+
+        assert_eq!(outcomes[0].result, Ok(()));
+        assert_eq!(
+            outcomes[0].renamed_to.as_deref(),
+            Some(scratch.path("Blade Runner.mkv").as_path())
+        );
+
+        let report = summarize(&outcomes);
+        assert_eq!(report.renamed.len(), 1);
+        assert_eq!(report.renamed[0].0, path);
+    }
+
+    #[test]
+    fn a_write_without_a_rename_reports_no_move() {
+        let scratch = Scratch::new("outcome-no-rename");
+        let path = scratch.copy_in("sample.mkv");
+
+        let changes = plan(
+            std::slice::from_ref(&path),
+            &all_fields(),
+            &Patterns::default(),
+        );
+        let outcomes = apply(&changes, &all_fields());
+
+        assert_eq!(outcomes[0].result, Ok(()));
+        assert_eq!(outcomes[0].renamed_to, None);
+        let report = summarize(&outcomes);
+        assert_eq!(report.renamed, [], "nothing was renamed");
     }
 }

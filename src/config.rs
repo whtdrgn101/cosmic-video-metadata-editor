@@ -2,6 +2,7 @@
 
 //! Persisted application configuration, managed by `cosmic-config`.
 
+use crate::media::naming::{self, Patterns};
 use cosmic::cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,19 @@ pub struct Config {
     pub scan_recursive: bool,
     /// Extensions (no leading dot, lowercase) treated as video files.
     pub media_extensions: Vec<String>,
+
+    /// Pattern for the metadata title of a film.
+    ///
+    /// The four patterns are stored as separate fields rather than as one
+    /// struct so that `cosmic-config` keeps each in its own file: a user who
+    /// hand-edits one and gets it wrong loses only that one to its default.
+    pub movie_title_pattern: String,
+    /// Pattern for the metadata title of an episode.
+    pub episode_title_pattern: String,
+    /// Pattern for the file name of a film.
+    pub movie_file_pattern: String,
+    /// Pattern for the file name of an episode.
+    pub episode_file_pattern: String,
 }
 
 impl Default for Config {
@@ -29,6 +43,10 @@ impl Default for Config {
                 .iter()
                 .map(|ext| (*ext).to_string())
                 .collect(),
+            movie_title_pattern: naming::DEFAULT_MOVIE_TITLE.to_owned(),
+            episode_title_pattern: naming::DEFAULT_EPISODE_TITLE.to_owned(),
+            movie_file_pattern: naming::DEFAULT_MOVIE_FILE.to_owned(),
+            episode_file_pattern: naming::DEFAULT_EPISODE_FILE.to_owned(),
         }
     }
 }
@@ -62,6 +80,30 @@ impl Config {
                 }
                 config
             }
+        }
+    }
+
+    /// The naming patterns in force.
+    ///
+    /// A pattern that has been emptied falls back to its default, because a
+    /// blank pattern would name every file the same thing.
+    #[must_use]
+    pub fn patterns(&self) -> Patterns {
+        let or_default = |stored: &String, fallback: &str| {
+            let trimmed = stored.trim();
+
+            if trimmed.is_empty() {
+                fallback.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+
+        Patterns {
+            movie_title: or_default(&self.movie_title_pattern, naming::DEFAULT_MOVIE_TITLE),
+            episode_title: or_default(&self.episode_title_pattern, naming::DEFAULT_EPISODE_TITLE),
+            movie_file: or_default(&self.movie_file_pattern, naming::DEFAULT_MOVIE_FILE),
+            episode_file: or_default(&self.episode_file_pattern, naming::DEFAULT_EPISODE_FILE),
         }
     }
 
@@ -168,6 +210,8 @@ mod tests {
             last_directory: Some(PathBuf::from("/media/tv")),
             scan_recursive: false,
             media_extensions: vec!["mkv".to_string(), "mp4".to_string()],
+            episode_file_pattern: "S%Season%E%Episode%.%FileExtension%".to_string(),
+            ..Config::default()
         };
         stored.write_entry(&handler).unwrap();
 
@@ -201,5 +245,55 @@ mod tests {
         // Uses the real lookup path, but only reads: `cosmic-config` creates the
         // directory for the id and nothing else until a write.
         assert!(Config::handler("io.github.whtdrgn101.VideoMetadataEditorTest").is_some());
+    }
+
+    #[test]
+    fn the_default_patterns_are_the_documented_ones() {
+        let patterns = Config::default().patterns();
+
+        assert_eq!(patterns, Patterns::default());
+    }
+
+    #[test]
+    fn a_configured_pattern_reaches_the_naming_layer() {
+        let config = Config {
+            episode_file_pattern: "S%Season%E%Episode% - %Title%.%FileExtension%".to_string(),
+            ..Config::default()
+        };
+
+        assert_eq!(
+            config.patterns().file_pattern(true),
+            "S%Season%E%Episode% - %Title%.%FileExtension%"
+        );
+        // The others are untouched.
+        assert_eq!(
+            config.patterns().file_pattern(false),
+            naming::DEFAULT_MOVIE_FILE
+        );
+    }
+
+    #[test]
+    fn an_emptied_pattern_falls_back_rather_than_naming_every_file_alike() {
+        let config = Config {
+            movie_file_pattern: String::new(),
+            episode_title_pattern: "   ".to_string(),
+            ..Config::default()
+        };
+
+        assert_eq!(config.patterns().movie_file, naming::DEFAULT_MOVIE_FILE);
+        assert_eq!(
+            config.patterns().episode_title,
+            naming::DEFAULT_EPISODE_TITLE
+        );
+    }
+
+    #[test]
+    fn a_pattern_is_trimmed_so_a_stray_space_cannot_pad_a_name() {
+        let config = Config {
+            movie_file_pattern: "  %Title%.%FileExtension%  ".to_string(),
+            ..Config::default()
+        };
+
+        assert_eq!(config.patterns().movie_file, "%Title%.%FileExtension%");
     }
 }
