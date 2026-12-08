@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <name>Video Metadata Editor</name>
-  <summary>Allows the editing of individual video file metadata and can be used to apply bulk changes to TV series videos.</summary>
+  <summary>Allows the editing of movie and tv-series metadata for video files</summary>
   <developer id="io.github.whtdrgn101">
     <name>whtdrgn101</name>
   </developer>
@@ -53,4 +53,20 @@
     <keyword>tv</keyword>
   </keywords>
   <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.0.0" date="2026-12-08">
+      <description>
+        <p>First complete release.</p>
+        <ul>
+          <li>Scan a folder for video files and review them in a sortable grid</li>
+          <li>Edit title, year and genre, one file at a time or across a selection</li>
+          <li>Number a selection as a series, from a season and a starting episode</li>
+          <li>Rename files to match the metadata being written</li>
+          <li>Adjust the naming patterns in Settings</li>
+          <li>Write to MP4, M4V, MKV and WebM, after a confirmation that shows
+          what each file holds now and what it will be called</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
 </component>

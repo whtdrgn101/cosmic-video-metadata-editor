@@ -1,5 +1,5 @@
 app-title = Video Metadata Editor
-app-comment = Allows the editing of individual video file metadata and can be used to apply bulk changes to TV series videos.
+app-comment = Allows the editing of movie and tv-series metadata for video files
 app-keywords = video;metadata;media;movies;tv;mkv;mp4;
 git-description = Git commit {$hash} on {$date}
 

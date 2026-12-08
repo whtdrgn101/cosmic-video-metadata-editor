@@ -8,7 +8,7 @@ binary with no runtime, no interpreter, and no garbage collector.
 
 ## Status
 
-Early. The application currently covers the library side of the workflow:
+Version 1.0. The whole workflow the application set out to cover is in place:
 
 - Pick a folder with a native XDG portal dialog (`Ctrl+O`)
 - Scan it for video files, recursively or one level deep

@@ -1,6 +1,6 @@
 [package]
 name = "video-metadata-editor"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 # Matches rust-toolchain.toml. `Option::map_or_default` needs it, and
 # clippy::incompatible_msrv uses it to catch a newer API slipping in.
