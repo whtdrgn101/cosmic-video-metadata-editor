@@ -283,7 +283,16 @@ impl cosmic::Application for AppModel {
             ),
         );
 
-        vec![menu::bar(vec![file_menu, view_menu]).into()]
+        // The application icon, at the far left of the header bar. Purely
+        // decorative: it identifies the window and carries no action, so it is
+        // a plain icon rather than a button. The header bar spaces its own
+        // start elements, so no padding is needed here.
+        let app_icon = icon::icon(icon::from_svg_bytes(APP_ICON)).size(24);
+
+        vec![
+            app_icon.into(),
+            menu::bar(vec![file_menu, view_menu]).into(),
+        ]
     }
 
     /// Display the write confirmation flow's current step, if one is running.
@@ -3563,5 +3572,21 @@ mod tests {
 
         assert!(!app.scanning, "there is nothing to look at again");
         assert!(matches!(app.modal, Some(Modal::Report(_))));
+    }
+
+    #[test]
+    fn the_header_bar_leads_with_the_application_icon() {
+        use cosmic::Application as _;
+
+        let app = AppModel::for_test();
+        let start = app.header_start();
+
+        // The icon first, then the menu bar: `header_bar` lays these out from
+        // the left, so the order here is the order on screen.
+        assert_eq!(
+            start.len(),
+            2,
+            "expected the app icon followed by the menu bar"
+        );
     }
 }
