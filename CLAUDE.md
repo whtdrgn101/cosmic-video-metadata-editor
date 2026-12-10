@@ -19,11 +19,14 @@ dependency.
 the metadata editor panel (title, year, genre), **writing** title, year and
 genre to MP4/M4V and MKV/WebM files, **series sequencing** (season plus a
 starting episode, numbered one per file), **file renaming** from a pattern
-(including `%Year%`, for Jellyfin's `Title (Year)` convention), and
-a **settings page** for the four naming patterns all work, behind a confirmation
-that shows what each file holds now and what it will be called. Reading tags
-back is implemented and is what the preview is built from. Not implemented:
-collection fields. Do not claim otherwise in docs or commits.
+(including `%Year%` and `%ProviderId%`, for Jellyfin's `Title (Year)
+[tmdbid-NNN]` convention), **`.nfo` sidecars** carrying a plot, a sort title
+and a provider identifier, and a **settings page** for the four naming patterns
+all work, behind a confirmation that shows what each file holds now, what it
+will be called, and which sidecar it will get. Reading tags back is implemented
+and is what the preview is built from. Not implemented: collection fields,
+cast and crew, and reading a sidecar back. Do not claim otherwise in docs or
+commits.
 
 ## Commands
 
@@ -184,10 +187,13 @@ src/
     scanner.rs       blocking directory walk
     genre.rs         the Genre vocabulary
     naming.rs        %Token% patterns, zero padding, file-name sanitizing
+    nfo.rs           .nfo sidecars: the XML, where it goes, what refuses it
+    provider.rs      the TMDb/TVDb/IMDb vocabulary and identifier shapes
     edit.rs          EditFields: the editor's values and their validity rules
 i18n/en/video_metadata_editor.ftl   every user-facing string
 resources/           desktop entry, appstream metadata, app icon
 build.rs             expands the desktop entry and metainfo from the .ftl via xdgen
+clippy.toml          `doc-valid-idents` only; lint *levels* stay in Cargo.toml
 ```
 
 `media/` stays free of application state and of `app.rs`: it is the domain layer
@@ -259,6 +265,54 @@ Rules worth keeping:
   error rather than reported twice. The same shape is what any future token
   with no sensible empty form should use.
 
+### Sidecars and provider identifiers
+
+Both exist because **Jellyfin barely reads embedded Matroska tags**, which was
+established by reading Jellyfin's own sources rather than assumed: a team member
+said in 2024 that the library it parses with does not support Matroska tags,
+what arrives comes through `ffprobe` and does not cover all fields, and "prefer
+embedded titles over filenames" has years of reports of doing nothing for
+films. Writing a correct `SUMMARY` or `SORT_WITH` into an MKV would therefore
+be work the server ignores. Two things it does read:
+
+- **An identifier in the file name.** Jellyfin's documentation says identifiers
+  may be given "in your movie/show file or folder name", so renaming — which
+  this application already does safely — is enough. `%ProviderId%` expands to
+  the whole tag (`tmdbid-680`) rather than the bare number, so one token serves
+  all three providers; the brackets belong to the pattern, because Jellyfin
+  takes `[]`, `()` and `{}` and the choice is the user's.
+- **A `.nfo` sidecar.** The documentation is explicit that local `.nfo`
+  metadata cannot be disabled and takes priority over remote providers like
+  TMDb. So `media/nfo.rs` is where the plot and the sort title live; they are
+  deliberately **not** written to either container.
+
+Rules worth keeping:
+
+- **An identifier is per-file, never per-selection.** Every other editor field
+  is one value broadcast over a ticked batch. An identifier names one title,
+  and Jellyfin reads one on an episode file as *that episode's* own, so even a
+  series cannot share one. `AppModel::provider_id_is_ambiguous` refuses the
+  write when a pattern asks for an identifier and more than one editable file
+  is ticked. Numbering is the only per-file field, and only because a sequence
+  can be derived; a set of identifiers cannot.
+- **A sidecar is named from the video's stem, so two rips of one film clash.**
+  `Film.mkv` and `Film.mp4` do not collide as videos — the extension keeps them
+  apart — but both want `Film.nfo`. `flag_sidecar_clashes` is a separate pass
+  from `flag_name_clashes` for exactly that reason, and reports both halves.
+- **A sidecar this application did not write is refused, not replaced.** One
+  from tinyMediaManager may hold a curated plot and a full cast, and replacing
+  it with these few fields would be a silent loss. `nfo::plan_for` treats the
+  sidecar beside the file's *current* name as its own, which is what makes
+  re-running the same edit work instead of being write-once.
+- **The sidecar takes the name the rename gives the file**, since Jellyfin
+  pairs the two by name. That is why `apply_one` writes it last.
+- **An empty sidecar is never written.** Local metadata outranks TMDb, so a
+  sidecar holding only a root element would actively stop Jellyfin filling the
+  gaps in rather than merely saying nothing.
+- **XML is escaped, not stripped.** One bare `&` makes Jellyfin discard the
+  whole sidecar, so `Fire & Ice` would cost every field in the file rather than
+  just that one.
+
 ### Renaming never overwrites
 
 Every way a rename could destroy a file is caught while planning, so the
@@ -283,8 +337,17 @@ the successful ones into `WriteReport::renamed`, and `AppModel::finish_write`
 then calls `adopt_renames` before showing the report. That matters twice over,
 because both the grid *and* `AppModel::checked` are keyed by path — without it a
 renamed row keeps a name that no longer exists, and its tick is dropped as
-missing the next time a scan lands. A rename is only ever reported once it has
-actually happened, so a failed write never moves the app's bookkeeping.
+missing the next time a scan lands.
+
+**A move that happened is reported even when a later step failed.** `apply_one`
+returns the destination *and* the result as two separate answers, because the
+sidecar is written after the rename: a sidecar failure must not hide a move, or
+the grid would be left pointing at a path that is gone. The destination is only
+ever set after `fs::rename` returned success, so this still never claims a
+rename that did not happen — which is the invariant that matters. Do not
+"simplify" `summarize` back into only reporting renames for successful
+outcomes; `a_sidecar_write_that_fails_still_reports_where_the_file_went` pins
+it.
 
 `finish_write` then rescans the folder, because a tag write changes
 modification times even when nothing is renamed, and the Modified column would
@@ -509,10 +572,12 @@ prototype did — a documented runtime requirement, detected at startup, with MK
 writes disabled with a clear reason rather than failing at write time. Because
 everything sits behind `ContainerIo`, that swap is one module.
 
-### What the backends can reach, for the fields not yet added (checked 2026-12-10)
+### What the backends can reach (checked 2026-12-10)
 
 Established by reading the two backends, not from the formats on paper. These
-are the constraints any new field has to be designed around:
+are why the plot, the sort title and the provider identifier go into a
+**sidecar** instead of into the containers — see "Sidecars and provider
+identifiers" above. Any further field has to be designed around them:
 
 - **`fastmkv` writes every tag at `TargetTypeValue = 50`** (movie/episode level)
   and its `Targets` is read-only — `edit::new_tag` hard-codes 50. So
@@ -534,6 +599,9 @@ are the constraints any new field has to be designed around:
 The author has also raised writing a Matroska library of their own. The same
 trait boundary is what makes that a drop-in replacement rather than a rewrite.
 
-One caveat to settle with the author first: Plex and Jellyfin largely ignore
-embedded Matroska tags and match on filename plus an online agent. Renaming may
-matter more than MKV tag writing, which is probably why the prototype did both.
+That caveat is now settled, and it was the right one: Plex and Jellyfin largely
+ignore embedded Matroska tags and match on filename plus an online agent.
+Renaming does matter more than MKV tag writing — which is why the prototype did
+both, and why this application now writes an identifier into the name and the
+richer fields into a sidecar. Title, year and genre still go into both
+containers, because a player reading the file directly does see them.

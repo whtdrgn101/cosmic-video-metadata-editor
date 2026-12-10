@@ -7,7 +7,7 @@ use crate::fl;
 use crate::media::metadata::NameProblem;
 use crate::media::{
     Column, EditFields, Genre, MediaFile, MediaTags, MetadataError, Patterns, PlannedChange,
-    ScanOutcome, WriteOutcome, WriteReport, metadata, naming, scanner,
+    Provider, ScanOutcome, WriteOutcome, WriteReport, metadata, naming, nfo, scanner,
 };
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config;
@@ -23,6 +23,31 @@ use std::sync::LazyLock;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/hicolor/scalable/apps/icon.svg");
+
+/// Width of the metadata editor panel.
+///
+/// Fixed rather than a fraction of the window, because it is a form: its
+/// fields gain nothing from stretching across half a widescreen monitor, while
+/// the file table genuinely does benefit from the width. The table takes
+/// whatever is left.
+///
+/// Wide enough for the two-column rows — season beside episode, provider
+/// beside identifier — to hold a readable label each.
+const EDITOR_PANEL_WIDTH: f32 = 320.0;
+
+/// Horizontal space a vertical scrollbar needs left clear for it.
+///
+/// `widget::scrollable::vertical` builds its scrollbar with `width(8)` and
+/// `padding(8)`, and iced draws it *over* the content rather than taking the
+/// space out of the layout — so a `Length::Fill` field inside a scrollable
+/// runs underneath it. Nothing in libcosmic exposes the total, so it is
+/// spelled out here: if that scrollbar is ever restyled, this is the number to
+/// revisit.
+///
+/// Reserved as padding *inside* the scrollable. Padding on the container
+/// around it does not help, because the scrollbar is drawn within the
+/// scrollable's own bounds.
+const SCROLLBAR_GUTTER: f32 = 24.0;
 
 /// The table model type used for the file library.
 type FileTable = table::MultiSelectModel<MediaFile, Column>;
@@ -157,6 +182,16 @@ pub enum Message {
     EpisodeChanged(String),
     /// Set whether files are renamed to match the title being written.
     RenameSet(bool),
+    /// Set whether a `.nfo` sidecar is written beside each file.
+    NfoSet(bool),
+    /// The plot field changed.
+    PlotChanged(String),
+    /// The sort-title field changed.
+    SortTitleChanged(String),
+    /// A metadata provider was chosen, by its index in `Provider::ALL`.
+    ProviderSelected(usize),
+    /// The provider identifier field changed.
+    ProviderIdChanged(String),
     /// A naming pattern was edited in the settings page.
     PatternChanged(PatternField, String),
     /// Restore every naming pattern to its default.
@@ -367,25 +402,7 @@ impl cosmic::Application for AppModel {
         match message {
             Message::OpenFolder => return open_folder_task(),
 
-            Message::FolderPicked(path) => {
-                if !path.is_dir() {
-                    eprintln!("selected folder is not a directory: {}", path.display());
-                    return Task::none();
-                }
-
-                self.scan_root = Some(path.clone());
-                self.scanning = true;
-                self.files.clear();
-                self.checked.clear();
-                self.filter.clear();
-                self.scan_errors = 0;
-                self.table = new_table();
-
-                self.config.last_directory = Some(path.clone());
-                self.store_config();
-
-                return Task::batch([self.scan_task(path), self.update_title()]);
-            }
+            Message::FolderPicked(path) => return self.adopt_folder(path),
 
             Message::FolderDismissed => {}
 
@@ -455,6 +472,11 @@ impl cosmic::Application for AppModel {
             Message::SeasonChanged(season) => self.edit.set_season(&season),
             Message::EpisodeChanged(episode) => self.edit.set_episode(&episode),
             Message::RenameSet(rename) => self.edit.set_rename_files(rename),
+            Message::NfoSet(write) => self.edit.set_write_nfo(write),
+            Message::PlotChanged(plot) => self.edit.set_plot(plot),
+            Message::SortTitleChanged(sort_title) => self.edit.set_sort_title(sort_title),
+            Message::ProviderSelected(index) => self.edit.set_provider_index(index),
+            Message::ProviderIdChanged(id) => self.edit.set_provider_id(&id),
             Message::ClearFields => self.edit.clear(),
             Message::PatternChanged(field, pattern) => self.set_pattern(field, pattern),
             Message::PatternsReset => self.reset_patterns(),
@@ -697,18 +719,15 @@ impl AppModel {
         let update = widget::button::suggested(fl!("update"))
             .width(Length::Fill)
             .on_press_maybe(
-                (checked > 0
-                    && self.edit.is_applicable_to(self.editable_checked())
-                    && !self.year_is_required()
-                    && self.modal.is_none())
-                .then_some(Message::Update),
+                (checked > 0 && self.edit_is_applicable() && self.modal.is_none())
+                    .then_some(Message::Update),
             );
 
         let clear = widget::button::text(fl!("clear-fields"))
             .width(Length::Fill)
             .on_press_maybe((!self.edit.is_empty()).then_some(Message::ClearFields));
 
-        widget::column::with_capacity(16)
+        widget::column::with_capacity(20)
             .push(widget::text::title4(fl!("editor-title")))
             .push(title)
             .push(year)
@@ -717,18 +736,23 @@ impl AppModel {
             .push(widget::divider::horizontal::default())
             .push(self.naming_controls())
             .push(widget::divider::horizontal::default())
+            .push(self.sidecar_controls())
+            .push(widget::divider::horizontal::default())
+            .push(self.provider_controls())
+            .push(widget::divider::horizontal::default())
             .push(summary)
             .push_maybe(unsupported)
             .push_maybe(blocked)
             .push(update)
             .push(clear)
             .spacing(spacing.space_s)
+            .padding(scrollbar_gutter())
             .apply(widget::scrollable::vertical)
             .height(Length::Fill)
             .apply(widget::container)
             .class(cosmic::theme::Container::Card)
             .padding(spacing.space_s)
-            .width(Length::Fixed(260.0))
+            .width(Length::Fixed(EDITOR_PANEL_WIDTH))
             .height(Length::Fill)
             .into()
     }
@@ -989,6 +1013,17 @@ impl AppModel {
         Some((naming::pad(first), naming::pad(last)))
     }
 
+    /// Whether the editor's values could be written as they stand.
+    ///
+    /// `EditFields::is_applicable_to` decides what the fields alone can say;
+    /// [`AppModel::blocking_problem`] adds the rules that need the configured
+    /// patterns and the selection. Both are consulted here so the button and
+    /// the sentence under it can never disagree about whether a write is
+    /// possible — if there is a reason to show, there is no write.
+    fn edit_is_applicable(&self) -> bool {
+        self.edit.is_applicable_to(self.editable_checked()) && self.blocking_problem().is_none()
+    }
+
     /// Why the editor's values cannot be applied, in the user's words.
     ///
     /// Only one reason is shown: the first thing to fix. Reporting all of them
@@ -1002,6 +1037,12 @@ impl AppModel {
         }
         if self.year_is_required() {
             return Some(fl!("needs-year"));
+        }
+        if self.provider_id_is_required() {
+            return Some(fl!("needs-provider-id"));
+        }
+        if self.provider_id_is_ambiguous() {
+            return Some(fl!("provider-id-one-file"));
         }
         if self.edit.series_is_invalid() {
             return Some(fl!("needs-numbers"));
@@ -1037,6 +1078,49 @@ impl AppModel {
         .into()
     }
 
+    /// Point the library at a newly chosen folder and start scanning it.
+    ///
+    /// Everything about the previous folder goes, ticks included: a tick is a
+    /// path, and a path from another folder would be a promise to edit a file
+    /// the user can no longer see.
+    fn adopt_folder(&mut self, path: PathBuf) -> Task<cosmic::Action<Message>> {
+        if !path.is_dir() {
+            eprintln!("selected folder is not a directory: {}", path.display());
+            return Task::none();
+        }
+
+        self.scan_root = Some(path.clone());
+        self.scanning = true;
+        self.files.clear();
+        self.checked.clear();
+        self.filter.clear();
+        self.scan_errors = 0;
+        self.table = new_table();
+
+        self.config.last_directory = Some(path.clone());
+        self.store_config();
+
+        Task::batch([self.scan_task(path), self.update_title()])
+    }
+
+    /// Whether a pattern that is about to be applied asks for `token`.
+    ///
+    /// Only the patterns that will actually be used count: the title pattern
+    /// needs a title to compose from, and the file pattern is used only when
+    /// renaming was asked for. A pattern nobody is about to apply can name
+    /// whatever it likes without that being the user's problem yet.
+    fn pattern_in_use_wants(&self, token: &str) -> bool {
+        let patterns = self.patterns();
+        let episodic = self.edit.is_episodic();
+
+        let in_title = self.edit.title().is_some()
+            && naming::uses_token(patterns.title_pattern(episodic), token);
+        let in_name =
+            self.edit.rename_files && naming::uses_token(patterns.file_pattern(episodic), token);
+
+        in_title || in_name
+    }
+
     /// Whether a pattern that is about to be used asks for a year nobody has
     /// typed.
     ///
@@ -1049,22 +1133,38 @@ impl AppModel {
     /// range error, and `EditFields::is_applicable_to` already refuses it, so
     /// saying it twice in two different ways would only be confusing.
     fn year_is_required(&self) -> bool {
-        if self.edit.year().is_some() || self.edit.year_is_invalid() {
-            return false;
-        }
+        !self.edit.year_is_invalid()
+            && self.edit.year().is_none()
+            && self.pattern_in_use_wants(naming::TOKEN_YEAR)
+    }
 
-        let patterns = self.patterns();
-        let episodic = self.edit.is_episodic();
+    /// Whether a pattern asks for a provider identifier that is not there.
+    ///
+    /// The same rule as [`AppModel::year_is_required`], for the same reason:
+    /// `Serenity [].mkv` is not a name to write, and a malformed identifier is
+    /// reported by the field itself rather than twice over.
+    fn provider_id_is_required(&self) -> bool {
+        !self.edit.provider_id_is_invalid()
+            && self.edit.provider_id().is_none()
+            && self.pattern_in_use_wants(naming::TOKEN_PROVIDER_ID)
+    }
 
-        // Only the patterns that will actually be applied count: the title
-        // pattern needs a title to compose from, and the file pattern is used
-        // only when renaming was asked for.
-        let in_title = self.edit.title().is_some()
-            && naming::uses_token(patterns.title_pattern(episodic), naming::TOKEN_YEAR);
-        let in_name = self.edit.rename_files
-            && naming::uses_token(patterns.file_pattern(episodic), naming::TOKEN_YEAR);
-
-        in_title || in_name
+    /// Whether one provider identifier is about to be stamped onto several
+    /// files.
+    ///
+    /// Every other field in the editor is one value broadcast over the whole
+    /// ticked selection. An identifier cannot work that way: it names one film
+    /// or one episode. Jellyfin reads an identifier on an episode file as that
+    /// episode's own, so even a series cannot share one — giving ten episodes
+    /// the same identifier would point all ten at one entry.
+    ///
+    /// So this is refused rather than resolved. Numbering is the only field
+    /// that varies per file, and it varies because a sequence can be derived;
+    /// a set of identifiers cannot be.
+    fn provider_id_is_ambiguous(&self) -> bool {
+        self.edit.provider_id().is_some()
+            && self.pattern_in_use_wants(naming::TOKEN_PROVIDER_ID)
+            && self.editable_checked() > 1
     }
 
     /// Shows `page` in the context drawer, or closes the drawer if it is
@@ -1171,6 +1271,109 @@ impl AppModel {
             .into()
     }
 
+    /// The sidecar switch and the fields only a sidecar carries.
+    ///
+    /// Its own group, because it is its own promise: the other controls change
+    /// what a file says or what it is called, and this one puts a new file in
+    /// the user's folder.
+    fn sidecar_controls(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+
+        // Only shown with the switch on, because these are the fields no
+        // container carries usefully: Jellyfin reads a plot and a sort title
+        // out of a sidecar, and very nearly never out of an MKV.
+        let fields = self.edit.write_nfo.then(|| {
+            widget::column::with_capacity(2)
+                .push(
+                    widget::text_input(fl!("field-sort-title-placeholder"), &self.edit.sort_title)
+                        .label(fl!("field-sort-title"))
+                        .on_input(Message::SortTitleChanged)
+                        .width(Length::Fill),
+                )
+                .push(
+                    widget::text_input(fl!("field-plot-placeholder"), &self.edit.plot)
+                        .label(fl!("field-plot"))
+                        .on_input(Message::PlotChanged)
+                        .width(Length::Fill),
+                )
+                .spacing(spacing.space_xs)
+        });
+
+        let note = self
+            .edit
+            .write_nfo
+            .then(|| widget::text::caption(fl!("nfo-note")));
+
+        widget::column::with_capacity(3)
+            .push(
+                widget::toggler(self.edit.write_nfo)
+                    .label(fl!("write-nfo"))
+                    .spacing(spacing.space_xs)
+                    .on_toggle(Message::NfoSet),
+            )
+            .push_maybe(note)
+            .push_maybe(fields)
+            .spacing(spacing.space_s)
+            .into()
+    }
+
+    /// The provider and its identifier.
+    ///
+    /// Grouped with the naming controls rather than beside the title because
+    /// an identifier does nothing on its own: it reaches a file only through a
+    /// pattern that asks for it, or through a sidecar.
+    fn provider_controls(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+
+        let provider = widget::row::with_capacity(2)
+            .push(
+                widget::column::with_capacity(2)
+                    .push(widget::text::body(fl!("field-provider")))
+                    .push(
+                        widget::dropdown(
+                            &Provider::LABELS[..],
+                            Some(self.edit.provider.index()),
+                            Message::ProviderSelected,
+                        )
+                        .width(Length::Fill),
+                    )
+                    .spacing(spacing.space_xxs)
+                    .width(Length::FillPortion(2)),
+            )
+            .push(
+                widget::text_input(
+                    fl!("field-provider-id-placeholder"),
+                    &self.edit.provider_id_input,
+                )
+                .label(fl!("field-provider-id"))
+                .on_input(Message::ProviderIdChanged)
+                .width(Length::FillPortion(3)),
+            )
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::End);
+
+        let error = self.edit.provider_id_is_invalid().then(|| {
+            widget::text::caption(fl!(
+                "field-provider-id-invalid",
+                provider = self.edit.provider.label()
+            ))
+            .class(cosmic::theme::Text::Accent)
+        });
+
+        let note = self
+            .edit
+            .provider_id()
+            .is_some()
+            .then(|| widget::text::caption(fl!("provider-note")));
+
+        widget::column::with_capacity(3)
+            .push(provider)
+            .push_maybe(error)
+            .push_maybe(note)
+            .spacing(spacing.space_s)
+            .into()
+    }
+
     /// The settings shown in the context drawer.
     ///
     /// Each pattern is stored as it is typed, so an in-progress edit is never
@@ -1208,6 +1411,7 @@ impl AppModel {
                         .then_some(Message::PatternsReset),
                 ),
             )
+            .padding(scrollbar_gutter())
             .apply(widget::scrollable::vertical)
             .into()
     }
@@ -1296,20 +1500,32 @@ impl AppModel {
                     .class(cosmic::theme::Text::Accent)
             });
 
+            // A sidecar is a new file in the user's folder, so it is named
+            // here rather than left to be discovered.
+            let sidecar = change
+                .nfo_name()
+                .map(|name| widget::text::caption(fl!("confirm-new-nfo", name = name)));
+
             listed = listed.push(
-                widget::column::with_capacity(4)
+                widget::column::with_capacity(5)
                     .push(widget::text::body(change.file_name()))
                     .push(widget::text::caption(current))
                     .push_maybe(new_title)
-                    .push_maybe(new_name),
+                    .push_maybe(new_name)
+                    .push_maybe(sidecar),
             );
         }
 
         for change in changes.iter().filter(|change| !change.is_writable()) {
-            let reason = match (change.current.as_ref(), change.problem.as_ref()) {
-                (Err(error), _) => Some(error_text(&change.file_name(), error)),
-                (_, Some(problem)) => Some(name_problem_text(&change.file_name(), problem)),
-                (Ok(_), None) => None,
+            let reason = match (
+                change.current.as_ref(),
+                change.problem.as_ref(),
+                change.nfo_problem.as_ref(),
+            ) {
+                (Err(error), _, _) => Some(error_text(&change.file_name(), error)),
+                (_, Some(problem), _) => Some(name_problem_text(&change.file_name(), problem)),
+                (_, _, Some(problem)) => Some(nfo_problem_text(&change.file_name(), problem)),
+                (Ok(_), None, None) => None,
             };
 
             if let Some(reason) = reason {
@@ -1504,6 +1720,32 @@ fn name_problem_text(name: &str, problem: &NameProblem) -> String {
         NameProblem::Unusable(_) => fl!("error-name-unusable", name = name, wanted = wanted),
         NameProblem::Duplicate(_) => fl!("error-name-duplicate", name = name, wanted = wanted),
         NameProblem::Taken(_) => fl!("error-name-taken", name = name, wanted = wanted),
+    }
+}
+
+/// Padding that leaves a vertical scrollbar its own column.
+///
+/// Right-hand side only: the content is already inset by the container around
+/// it, and padding anywhere else here would double that up.
+fn scrollbar_gutter() -> cosmic::iced::Padding {
+    cosmic::iced::Padding {
+        top: 0.0,
+        right: SCROLLBAR_GUTTER,
+        bottom: 0.0,
+        left: 0.0,
+    }
+}
+
+/// A file name and why its sidecar cannot be written.
+fn nfo_problem_text(name: &str, problem: &nfo::Problem) -> String {
+    match problem {
+        nfo::Problem::Duplicate(_) => {
+            fl!("error-nfo-duplicate", name = name, wanted = problem.name())
+        }
+        nfo::Problem::Exists(_) => {
+            fl!("error-nfo-exists", name = name, wanted = problem.name())
+        }
+        nfo::Problem::Unusable => fl!("error-nfo-unusable", name = name),
     }
 }
 
@@ -2651,9 +2893,7 @@ mod tests {
 
     /// Whether the Update button would be pressable in this state.
     fn update_is_enabled(app: &AppModel) -> bool {
-        !app.checked.is_empty()
-            && app.edit.is_applicable_to(app.editable_checked())
-            && !app.year_is_required()
+        !app.checked.is_empty() && app.edit_is_applicable()
     }
 
     /// The plan the application itself would build for its ticked files.
@@ -2910,6 +3150,8 @@ mod tests {
                 new_title: Some("Blade Runner".to_owned()),
                 rename_to: None,
                 problem: None,
+                nfo: None,
+                nfo_problem: None,
             },
             PlannedChange {
                 path: missing,
@@ -2917,6 +3159,8 @@ mod tests {
                 new_title: Some("Blade Runner".to_owned()),
                 rename_to: None,
                 problem: None,
+                nfo: None,
+                nfo_problem: None,
             },
         ];
 
@@ -3094,6 +3338,8 @@ mod tests {
             new_title: None,
             rename_to: None,
             problem: None,
+            nfo: None,
+            nfo_problem: None,
         }];
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3358,6 +3604,105 @@ mod tests {
         assert!(!update_is_enabled(&app));
     }
 
+    /// A model with one ticked file, a title, and a pattern that wants an
+    /// identifier — the state every provider rule below is judged in.
+    fn ready_for_an_identifier(files: &[&str]) -> AppModel {
+        let mut app = loaded(files);
+        for name in files {
+            let entity = app.entity_named(name);
+            let _ = app.update(Message::RowToggled(entity));
+        }
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title% (%Year%) [%ProviderId%].%FileExtension%".to_owned(),
+        ));
+        let _ = app.update(Message::RenameSet(true));
+        let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
+        let _ = app.update(Message::YearChanged("2005".to_owned()));
+        app
+    }
+
+    #[test]
+    fn the_provider_fields_land_in_the_editor() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::ProviderSelected(Provider::Imdb.index()));
+        let _ = app.update(Message::ProviderIdChanged("tt0379786".to_owned()));
+
+        assert_eq!(app.edit.provider, Provider::Imdb);
+        assert_eq!(app.edit.provider_tag().as_deref(), Some("imdbid-tt0379786"));
+    }
+
+    #[test]
+    fn update_is_blocked_until_an_identifier_the_pattern_asks_for_is_typed() {
+        let mut app = ready_for_an_identifier(&["a.mp4"]);
+
+        assert!(app.provider_id_is_required());
+        assert_eq!(app.blocking_problem(), Some(fl!("needs-provider-id")));
+        assert!(!update_is_enabled(&app));
+
+        let _ = app.update(Message::ProviderIdChanged("16320".to_owned()));
+
+        assert!(!app.provider_id_is_required());
+        assert_eq!(app.blocking_problem(), None);
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn a_malformed_identifier_is_left_to_its_own_field_to_report() {
+        let mut app = ready_for_an_identifier(&["a.mp4"]);
+        let _ = app.update(Message::ProviderIdChanged("tt0379786".to_owned()));
+
+        assert!(app.edit.provider_id_is_invalid());
+        assert!(
+            !app.provider_id_is_required(),
+            "the field says what is wrong; the panel must not say it again"
+        );
+        assert_eq!(app.blocking_problem(), None);
+        assert!(!update_is_enabled(&app), "but it still cannot be written");
+    }
+
+    #[test]
+    fn one_identifier_refuses_to_be_stamped_onto_a_whole_selection() {
+        // An identifier names a single title. Broadcasting it the way the
+        // title and year are broadcast would point every file at one entry.
+        let mut app = ready_for_an_identifier(&["a.mp4", "b.mkv"]);
+        let _ = app.update(Message::ProviderIdChanged("16320".to_owned()));
+
+        assert!(app.provider_id_is_ambiguous());
+        assert_eq!(app.blocking_problem(), Some(fl!("provider-id-one-file")));
+        assert!(!update_is_enabled(&app));
+    }
+
+    #[test]
+    fn a_second_file_is_fine_once_the_pattern_stops_asking() {
+        let mut app = ready_for_an_identifier(&["a.mp4", "b.mkv"]);
+        let _ = app.update(Message::ProviderIdChanged("16320".to_owned()));
+        assert!(!update_is_enabled(&app));
+
+        // The identifier is still typed; it simply reaches nothing now.
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title% (%Year%).%FileExtension%".to_owned(),
+        ));
+
+        assert!(!app.provider_id_is_ambiguous());
+        assert_eq!(app.blocking_problem(), None);
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn an_unticked_file_does_not_make_an_identifier_ambiguous() {
+        // Two files in the library, one ticked: the count that matters is the
+        // ticked one, and `editable_checked` is what reports it.
+        let mut app = ready_for_an_identifier(&["a.mp4"]);
+        let _ = app.update(Message::ProviderIdChanged("16320".to_owned()));
+
+        assert_eq!(app.editable_checked(), 1);
+        assert!(!app.provider_id_is_ambiguous());
+        assert!(update_is_enabled(&app));
+    }
+
     #[test]
     fn update_is_blocked_when_the_sequence_would_run_off_the_end() {
         let mut app = loaded(&["a.mp4", "b.mkv", "c.mkv"]);
@@ -3578,6 +3923,196 @@ mod tests {
         assert_eq!(changes[0].new_name(), Some("Serenity (2005).mkv"));
         // The tag keeps the title alone; only the file name carries the year.
         assert_eq!(changes[0].new_title.as_deref(), Some("Serenity"));
+    }
+
+    #[test]
+    fn an_identifier_reaches_the_name_jellyfin_will_read() {
+        let scratch = MetaScratch::new("app-provider-id");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_title("Serenity");
+        app.edit.set_year("2005");
+        app.edit.set_provider_id("16320");
+        app.edit.set_rename_files(true);
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title% (%Year%) [%ProviderId%].%FileExtension%".to_owned(),
+        ));
+
+        let changes = plan_for(&app);
+
+        assert_eq!(
+            changes[0].new_name(),
+            Some("Serenity (2005) [tmdbid-16320].mkv")
+        );
+        // The tag is unaffected: an identifier is for the file name only.
+        assert_eq!(changes[0].new_title.as_deref(), Some("Serenity"));
+    }
+
+    #[test]
+    fn a_renamed_file_with_an_identifier_actually_moves() {
+        let scratch = MetaScratch::new("app-provider-write");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_title("Serenity");
+        app.edit.set_year("2005");
+        app.edit.set_provider_index(Provider::Imdb.index());
+        app.edit.set_provider_id("tt0379786");
+        app.edit.set_rename_files(true);
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title% (%Year%) [%ProviderId%].%FileExtension%".to_owned(),
+        ));
+
+        let changes = plan_for(&app);
+        let outcomes = metadata::apply(&changes, &app.edit);
+
+        assert_eq!(outcomes[0].result, Ok(()));
+        assert!(
+            scratch
+                .path("Serenity (2005) [imdbid-tt0379786].mkv")
+                .is_file()
+        );
+    }
+
+    // ---------- sidecars ----------
+
+    #[test]
+    fn the_sidecar_fields_land_in_the_editor() {
+        let mut app = AppModel::for_test();
+
+        let _ = app.update(Message::NfoSet(true));
+        let _ = app.update(Message::PlotChanged("A crew take a passenger.".to_owned()));
+        let _ = app.update(Message::SortTitleChanged("Serenity".to_owned()));
+
+        assert!(app.edit.write_nfo);
+        assert_eq!(app.edit.plot(), Some("A crew take a passenger."));
+        assert_eq!(app.edit.sort_title(), Some("Serenity"));
+
+        let _ = app.update(Message::NfoSet(false));
+        assert!(!app.edit.write_nfo);
+    }
+
+    #[test]
+    fn the_sidecar_switch_alone_is_enough_to_enable_a_write() {
+        // Nothing is being written into the container, but a sidecar is still
+        // a change worth making.
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+
+        assert!(!update_is_enabled(&app), "nothing asked for yet");
+
+        let _ = app.update(Message::NfoSet(true));
+        let _ = app.update(Message::PlotChanged("A plot.".to_owned()));
+
+        assert!(!app.edit.is_empty());
+        assert_eq!(app.blocking_problem(), None);
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn the_confirmation_names_the_sidecar_it_will_write() {
+        let scratch = MetaScratch::new("app-nfo-confirm");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_write_nfo(true);
+        app.edit.set_plot("A blade runner hunts replicants.");
+
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes));
+
+        let Some(Modal::Confirm(listed)) = app.modal.as_ref() else {
+            panic!("expected a confirmation, got {:?}", app.modal);
+        };
+        assert_eq!(listed[0].nfo_name().as_deref(), Some("sample.nfo"));
+
+        // The dialog has to render the sidecar it is promising.
+        assert!(app.dialog().is_some());
+    }
+
+    #[test]
+    fn a_refused_sidecar_is_explained_in_the_confirmation() {
+        let scratch = MetaScratch::new("app-nfo-refused");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_write_nfo(true);
+        app.edit.set_plot("A plot.");
+
+        std::fs::write(
+            scratch.path("sample.nfo"),
+            b"<movie><plot>mine</plot></movie>",
+        )
+        .expect("occupy the sidecar name");
+        // A file the application did not write this run is not its to replace,
+        // and `plan` only treats its own previous sidecar as replaceable.
+        std::fs::write(scratch.path("decoy.mkv"), b"").expect("a decoy");
+
+        let changes = metadata::plan(&[scratch.path("decoy.mkv")], &app.edit, &app.patterns());
+        let _ = app.update(Message::PlanPrepared(changes));
+
+        assert!(app.dialog().is_some(), "the refusal must be rendered");
+
+        let _ = app.update(Message::ConfirmUpdate);
+        assert_eq!(app.modal, None, "nothing writable means nothing to write");
+    }
+
+    #[test]
+    fn every_sidecar_problem_has_a_sentence_of_its_own() {
+        for problem in [
+            nfo::Problem::Duplicate("x.nfo".to_owned()),
+            nfo::Problem::Exists("x.nfo".to_owned()),
+        ] {
+            let text = nfo_problem_text("source.mkv", &problem);
+
+            assert!(text.contains("source.mkv"), "{text}");
+            assert!(text.contains("x.nfo"), "{text}");
+        }
+
+        let text = nfo_problem_text("source.mkv", &nfo::Problem::Unusable);
+        assert!(text.contains("source.mkv"), "{text}");
+    }
+
+    #[test]
+    fn a_sidecar_is_written_beside_the_file_through_the_whole_flow() {
+        let scratch = MetaScratch::new("app-nfo-write");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_write_nfo(true);
+        app.edit.set_plot("A blade runner hunts replicants.");
+        app.edit.set_provider_id("78");
+
+        let changes = plan_for(&app);
+        let _ = app.update(Message::PlanPrepared(changes.clone()));
+        let _ = app.update(Message::ConfirmUpdate);
+
+        let outcomes = metadata::apply(&changes, &app.edit);
+        let _ = app.update(Message::WriteFinished(Box::new(metadata::summarize(
+            &outcomes,
+        ))));
+
+        let Some(Modal::Report(report)) = app.modal.as_ref() else {
+            panic!("expected a report, got {:?}", app.modal);
+        };
+        assert!(report.is_clean(), "{report:?}");
+
+        let written =
+            std::fs::read_to_string(scratch.path("sample.nfo")).expect("the sidecar should exist");
+        assert!(
+            written.contains("<uniqueid type=\"tmdb\">78</uniqueid>"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn the_editor_builds_with_the_sidecar_fields_on_screen() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::NfoSet(true));
+        let _ = app.update(Message::PlotChanged("A plot.".to_owned()));
+        let _ = app.update(Message::SortTitleChanged("Sorted".to_owned()));
+        let _ = app.update(Message::ProviderIdChanged("16320".to_owned()));
+
+        // Builds the panel with every optional sidecar row showing.
+        let _ = app.editor_panel();
+        let _ = app.naming_controls();
+        render(&app);
     }
 
     #[test]

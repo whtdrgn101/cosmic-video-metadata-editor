@@ -2,8 +2,8 @@
 
 //! The metadata fields being edited, and the rules for what counts as valid.
 
-use crate::media::Genre;
 use crate::media::naming::{self, MAX_NUMBER};
+use crate::media::{Genre, Provider};
 
 /// The earliest plausible release year: Louis Le Prince's Roundhay Garden Scene.
 pub const MIN_YEAR: u16 = 1888;
@@ -16,6 +16,13 @@ const YEAR_DIGITS: usize = 4;
 
 /// How many digits a season or episode number may have.
 const NUMBER_DIGITS: usize = 3;
+
+/// How many characters a provider identifier may have.
+///
+/// Generous: TMDb is into seven digits and an IMDb identifier is `tt` plus
+/// seven or eight, so this is room to spare rather than a limit anyone will
+/// meet. It exists so a stray paste cannot fill the field with a document.
+const PROVIDER_ID_CHARS: usize = 16;
 
 /// The values typed into the metadata editor.
 ///
@@ -38,6 +45,20 @@ pub struct EditFields {
     pub episode_input: String,
     /// Whether each file is renamed to match the title being written.
     pub rename_files: bool,
+    /// Which metadata provider `provider_id_input` belongs to.
+    pub provider: Provider,
+    /// Whether a `.nfo` sidecar is written beside each file.
+    pub write_nfo: bool,
+    /// The plot summary, which only a sidecar can carry usefully.
+    pub plot: String,
+    /// A title to sort under, when it differs from the title.
+    pub sort_title: String,
+    /// The provider's identifier for this title, as typed.
+    ///
+    /// Held as text rather than parsed because the three providers do not
+    /// agree on a shape: TMDb and TVDb number their entries and IMDb prefixes
+    /// a number with `tt`. [`EditFields::provider_id`] is the value to use.
+    pub provider_id_input: String,
 }
 
 impl EditFields {
@@ -85,6 +106,46 @@ impl EditFields {
     /// Turns renaming on or off.
     pub fn set_rename_files(&mut self, rename: bool) {
         self.rename_files = rename;
+    }
+
+    /// Turns sidecar writing on or off.
+    pub fn set_write_nfo(&mut self, write: bool) {
+        self.write_nfo = write;
+    }
+
+    /// Replaces the plot summary.
+    pub fn set_plot(&mut self, plot: impl Into<String>) {
+        self.plot = plot.into();
+    }
+
+    /// Replaces the sort title.
+    pub fn set_sort_title(&mut self, sort_title: impl Into<String>) {
+        self.sort_title = sort_title.into();
+    }
+
+    /// Selects the provider at `index` in [`Provider::ALL`].
+    ///
+    /// The identifier is deliberately left alone. Switching provider with an
+    /// identifier already typed is how a mistake gets corrected, and wiping
+    /// the field would punish exactly that.
+    pub fn set_provider_index(&mut self, index: usize) {
+        if let Some(provider) = Provider::from_index(index) {
+            self.provider = provider;
+        }
+    }
+
+    /// Accepts a provider identifier as typed.
+    ///
+    /// Only letters and digits are kept, which quietly removes the brackets
+    /// and the `[tmdbid-...]` wrapper someone may copy in along with the
+    /// number. Whether what is left is a usable identifier is
+    /// [`Provider::accepts`]'s decision, not this one's.
+    pub fn set_provider_id(&mut self, input: &str) {
+        self.provider_id_input = input
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(PROVIDER_ID_CHARS)
+            .collect();
     }
 
     /// The season to write, or `None` when empty or out of range.
@@ -137,6 +198,48 @@ impl EditFields {
         let year = self.year_input.parse::<u16>().ok()?;
 
         (MIN_YEAR..=MAX_YEAR).contains(&year).then_some(year)
+    }
+
+    /// The plot to write, trimmed, or `None` when only whitespace was typed.
+    ///
+    /// Kept as typed otherwise, newlines included: a plot is prose, and a
+    /// sidecar carries it verbatim.
+    #[must_use]
+    pub fn plot(&self) -> Option<&str> {
+        let plot = self.plot.trim();
+
+        (!plot.is_empty()).then_some(plot)
+    }
+
+    /// The sort title to write, trimmed, or `None` when nothing was typed.
+    #[must_use]
+    pub fn sort_title(&self) -> Option<&str> {
+        let sort_title = self.sort_title.trim();
+
+        (!sort_title.is_empty()).then_some(sort_title)
+    }
+
+    /// The provider identifier to use, or `None` when it is empty or unusable.
+    #[must_use]
+    pub fn provider_id(&self) -> Option<String> {
+        self.provider.normalize(&self.provider_id_input)
+    }
+
+    /// The identifier as it belongs in a file name, such as `tmdbid-680`.
+    #[must_use]
+    pub fn provider_tag(&self) -> Option<String> {
+        self.provider.tag_for(&self.provider_id_input)
+    }
+
+    /// Whether the identifier field holds something this provider cannot use.
+    ///
+    /// An empty field is not an error; `tt680` under TMDb is. Reported rather
+    /// than silently dropped, because an identifier that does not resolve
+    /// sends Jellyfin straight back to the title search it was meant to
+    /// replace — which looks like the application having done nothing.
+    #[must_use]
+    pub fn provider_id_is_invalid(&self) -> bool {
+        !self.provider_id_input.is_empty() && self.provider_id().is_none()
     }
 
     /// The title to write, trimmed, or `None` when only whitespace was typed.
@@ -199,6 +302,7 @@ impl EditFields {
             && self.genre.is_none()
             && !self.sequence_as_series
             && !self.rename_files
+            && !self.write_nfo
     }
 
     /// Whether these fields could be written as they stand.
@@ -210,6 +314,7 @@ impl EditFields {
     pub fn is_applicable_to(&self, count: usize) -> bool {
         !self.is_empty()
             && !self.year_is_invalid()
+            && !self.provider_id_is_invalid()
             && !self.series_is_invalid()
             && !self.title_is_required()
             && !self.title_is_unusable_as_a_name()
@@ -226,6 +331,117 @@ impl EditFields {
     /// Empties every field.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    /// Fields carrying a TMDb identifier.
+    fn with_id(provider: Provider, id: &str) -> EditFields {
+        let mut fields = EditFields::default();
+        fields.set_provider_index(provider.index());
+        fields.set_provider_id(id);
+        fields
+    }
+
+    #[test]
+    fn the_identifier_field_keeps_only_letters_and_digits() {
+        let fields = with_id(Provider::Tmdb, "[tmdbid-16320]");
+
+        // The wrapper someone pastes in with the number is simply dropped.
+        assert_eq!(fields.provider_id_input, "tmdbid16320");
+    }
+
+    #[test]
+    fn a_pasted_number_is_taken_as_it_is() {
+        let fields = with_id(Provider::Tmdb, "16320");
+
+        assert_eq!(fields.provider_id(), Some("16320".to_owned()));
+        assert_eq!(fields.provider_tag(), Some("tmdbid-16320".to_owned()));
+        assert!(!fields.provider_id_is_invalid());
+    }
+
+    #[test]
+    fn an_imdb_identifier_survives_the_field_and_is_lowercased() {
+        let fields = with_id(Provider::Imdb, "TT0379786");
+
+        assert_eq!(fields.provider_tag(), Some("imdbid-tt0379786".to_owned()));
+    }
+
+    #[test]
+    fn an_identifier_the_provider_cannot_use_is_reported() {
+        let fields = with_id(Provider::Tmdb, "tt0379786");
+
+        assert!(fields.provider_id_is_invalid());
+        assert_eq!(fields.provider_id(), None);
+        assert_eq!(fields.provider_tag(), None);
+    }
+
+    #[test]
+    fn an_empty_identifier_is_not_an_error() {
+        let fields = EditFields::default();
+
+        assert!(!fields.provider_id_is_invalid());
+        assert_eq!(fields.provider_id(), None);
+    }
+
+    #[test]
+    fn switching_provider_keeps_what_was_typed() {
+        // Which is how a mistake gets corrected: the number was right and the
+        // provider was wrong.
+        let mut fields = with_id(Provider::Tmdb, "tt0379786");
+        assert!(fields.provider_id_is_invalid());
+
+        fields.set_provider_index(Provider::Imdb.index());
+
+        assert_eq!(fields.provider_id_input, "tt0379786");
+        assert!(!fields.provider_id_is_invalid());
+    }
+
+    #[test]
+    fn an_index_past_the_providers_changes_nothing() {
+        let mut fields = with_id(Provider::Imdb, "tt1");
+        fields.set_provider_index(Provider::ALL.len());
+
+        assert_eq!(fields.provider, Provider::Imdb);
+    }
+
+    #[test]
+    fn an_overlong_paste_is_cut_rather_than_kept() {
+        let fields = with_id(Provider::Tmdb, &"1".repeat(40));
+
+        assert_eq!(fields.provider_id_input.len(), PROVIDER_ID_CHARS);
+    }
+
+    #[test]
+    fn a_malformed_identifier_blocks_a_write_like_a_bad_year_does() {
+        let mut fields = with_id(Provider::Tmdb, "tt0379786");
+        fields.set_title("Serenity");
+
+        assert!(!fields.is_applicable_to(1));
+
+        fields.set_provider_index(Provider::Imdb.index());
+        assert!(fields.is_applicable_to(1));
+    }
+
+    #[test]
+    fn an_identifier_alone_does_not_count_as_a_filled_field() {
+        // Like the season and episode boxes, it only means something through
+        // a switch and a pattern, so on its own there is nothing to write.
+        let fields = with_id(Provider::Tmdb, "16320");
+
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_fields_resets_the_provider_too() {
+        let mut fields = with_id(Provider::Imdb, "tt0379786");
+        fields.clear();
+
+        assert_eq!(fields.provider, Provider::default());
+        assert_eq!(fields.provider_id_input, "");
     }
 }
 

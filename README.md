@@ -8,7 +8,7 @@ binary with no runtime, no interpreter, and no garbage collector.
 
 ## Status
 
-Version 1.0. The whole workflow the application set out to cover is in place:
+Version 1.1. The whole workflow the application set out to cover is in place:
 
 - Pick a folder with a native XDG portal dialog (`Ctrl+O`)
 - Scan it for video files, recursively or one level deep
@@ -22,6 +22,9 @@ Version 1.0. The whole workflow the application set out to cover is in place:
 - Number a ticked selection as a series: set the season and the episode to start
   from, and each file gets the next episode number
 - Rename files to match the title being written
+- Give a title a TMDb, TVDb or IMDb identifier, and put it in the file name so
+  Jellyfin stops guessing
+- Write a `.nfo` sidecar carrying a plot, a sort title and that identifier
 - Adjust the naming patterns in Settings, reached by the gear in the header bar
 - Write those values to the ticked MP4 and MKV files, after a confirmation that
   shows what each file holds now and what it will be called
@@ -109,8 +112,8 @@ Four patterns live in **Settings**, and each can be edited:
 | Film file name | `%Title% (%Year%).%FileExtension%` |
 | Episode file name | `%Title% - S%Season% - E%Episode%.%FileExtension%` |
 
-The tokens are `%Title%`, `%Year%`, `%Season%`, `%Episode%` and
-`%FileExtension%`, and their case does not matter. Rearranging them is enough to
+The tokens are `%Title%`, `%Year%`, `%Season%`, `%Episode%`,
+`%FileExtension%` and `%ProviderId%`, and their case does not matter. Rearranging them is enough to
 match another convention — `S%Season%E%Episode% - %Title%.%FileExtension%`
 produces `S01E02 - Firefly.mkv`.
 
@@ -126,6 +129,49 @@ Changing a default only affects a fresh install, or one where you have pressed
 A token that is not recognized is left in the name as written, so a typo shows
 up in the confirmation rather than quietly disappearing. A pattern left empty
 falls back to its default. **Restore defaults** puts all four back.
+
+## Helping Jellyfin find the right title
+
+Jellyfin identifies a film by searching for whatever title it parses out of the
+name, which is where a wrong match comes from. Two things remove the search, and
+this is what they are for.
+
+**An identifier in the file name.** Pick the provider, paste the number, and use
+`%ProviderId%` in the file name pattern:
+
+| Pattern | Result |
+| --- | --- |
+| `%Title% (%Year%) [%ProviderId%].%FileExtension%` | `Serenity (2005) [tmdbid-16320].mkv` |
+
+The token expands to the whole tag, so one pattern works for all three
+providers. The brackets are yours: Jellyfin takes `[]`, `()` and `{}`. TMDb is
+worth preferring — Jellyfin does not query IMDb directly, it asks TMDb to
+translate an IMDb identifier first.
+
+An identifier names one title, so **it is only used when you have ticked a
+single file.** Everything else in the editor is one value applied to the whole
+selection; an identifier cannot be, because giving ten episodes one identifier
+would point all ten at the same entry.
+
+**A `.nfo` sidecar.** Switch on **Write .nfo sidecar** and each file gets a
+`Name.nfo` beside it holding the title, year, genre, plot, sort title and
+identifier. This is the only way to get a plot or a sort title into Jellyfin
+from here: it reads those out of a sidecar and, in practice, out of nothing
+else. Jellyfin's own documentation says local `.nfo` metadata cannot be
+disabled and takes priority over TMDb.
+
+Three things the sidecar will not do:
+
+- **It will not replace one it did not write.** A sidecar from another tool may
+  hold a full cast and a curated plot; it is reported and the file is skipped.
+  Delete it and write again. Its own sidecar from a previous run is replaced
+  without complaint.
+- **It will not let two files share one.** A sidecar drops the extension, so an
+  MKV and an MP4 rip of the same film both want `Film.nfo`. Both are reported
+  rather than one quietly overwriting the other — rename them apart, or do them
+  one at a time.
+- **It is not read back.** The preview is built from the files' own tags, not
+  from any sidecar already there.
 
 ## Supported file types
 

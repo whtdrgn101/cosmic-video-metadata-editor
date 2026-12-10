@@ -54,6 +54,21 @@
   </keywords>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.1.0" date="2026-12-10">
+      <description>
+        <p>Helps Jellyfin identify what it is given, and tidies the window chrome.</p>
+        <ul>
+          <li>Settings and About are header-bar icons rather than a View menu</li>
+          <li>Film file names carry the release year by default, which is how
+          Jellyfin identifies a film</li>
+          <li>Give a title its TMDb, TVDb or IMDb identifier and place it in the
+          file name, so the server stops guessing from the name</li>
+          <li>Write a .nfo sidecar carrying a plot, a sort title and that
+          identifier — the fields a media server reads from nothing else</li>
+          <li>A wider metadata editor panel, with room for its scrollbar</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-08">
       <description>
         <p>First complete release.</p>

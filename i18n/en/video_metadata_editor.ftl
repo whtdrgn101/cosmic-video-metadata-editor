@@ -78,9 +78,22 @@ sequence-range = Episodes { $first } to { $last }, one per file, in the order li
 sequence-span = { $first } to { $last }
 rename-files = Rename files to match
 rename-note = Each file is renamed to match the title being written.
+write-nfo = Write .nfo sidecar
+nfo-note = Jellyfin reads a sidecar in preference to a provider, and reads these fields out of nothing else.
+field-sort-title = Sort title
+field-sort-title-placeholder = Leave blank to sort by title
+field-plot = Plot
+field-plot-placeholder = Short summary
+field-provider = Provider
+field-provider-id = Identifier
+field-provider-id-placeholder = e.g. 16320
+field-provider-id-invalid = Not an identifier { $provider } would recognize.
+provider-note = Add { "%" }ProviderId{ "%" } to the file name pattern in Settings for Jellyfin to read this.
 needs-title = Enter a title: the name is built from it.
 title-unusable = This title cannot be turned into a file name.
 needs-year = Enter a year: the naming pattern in use includes one.
+needs-provider-id = Enter an identifier: the naming pattern in use includes one.
+provider-id-one-file = An identifier names one title. Tick a single file to use it.
 needs-numbers = Enter a season and the episode to start from.
 sequence-too-long = Too many files to number: the sequence would pass episode { $max }.
 
@@ -103,6 +116,7 @@ confirm-skipped =
     }
 confirm-new-title = title: { $title }
 confirm-new-name = rename to: { $name }
+confirm-new-nfo = sidecar: { $name }
 confirm-renaming = Files will be renamed as well as retagged.
 confirm-write = Write
 confirm-cancel = Cancel
@@ -128,6 +142,9 @@ error-refused = { $name }: refused — { $detail }
 error-name-unusable = { $name }: { $wanted } cannot be used as a file name
 error-name-duplicate = { $name }: another checked file also wants the name { $wanted }
 error-name-taken = { $name }: a file named { $wanted } is already there
+error-nfo-duplicate = { $name }: another checked file also wants the sidecar { $wanted }
+error-nfo-exists = { $name }: { $wanted } is already there and will not be replaced
+error-nfo-unusable = { $name }: no sidecar name can be made for this file
 checked-unsupported =
     { $count ->
         [one] 1 checked file is not an MP4 or Matroska file and will be skipped

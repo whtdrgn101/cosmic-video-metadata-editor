@@ -30,6 +30,14 @@ pub const TOKEN_EPISODE: &str = "Episode";
 /// The original file's extension, without a leading dot.
 pub const TOKEN_EXTENSION: &str = "FileExtension";
 
+/// The metadata provider's identifier, prefix included: `tmdbid-680`.
+///
+/// Expands to the whole tag rather than the bare number so that one token
+/// serves all three providers. The brackets around it belong to the pattern,
+/// exactly as the parentheses around [`TOKEN_YEAR`] do, because Jellyfin
+/// accepts `[]`, `()` and `{}` and the choice is the user's.
+pub const TOKEN_PROVIDER_ID: &str = "ProviderId";
+
 /// Every token a pattern may use, for the settings page to list.
 pub const TOKENS: &[&str] = &[
     TOKEN_TITLE,
@@ -37,6 +45,7 @@ pub const TOKENS: &[&str] = &[
     TOKEN_SEASON,
     TOKEN_EPISODE,
     TOKEN_EXTENSION,
+    TOKEN_PROVIDER_ID,
 ];
 
 /// The metadata title of a film: just the title as typed.
@@ -134,6 +143,8 @@ pub struct Values<'a> {
     pub episode: Option<u16>,
     /// The original file's extension, so a rename never changes the container.
     pub extension: &'a str,
+    /// The provider tag for this title, prefix included, when one was given.
+    pub provider_tag: Option<&'a str>,
 }
 
 /// Expands every recognized `%Token%` in `pattern`.
@@ -191,6 +202,9 @@ fn substitute(name: &str, values: &Values<'_>) -> Option<String> {
     }
     if name.eq_ignore_ascii_case(TOKEN_EXTENSION) {
         return Some(values.extension.to_owned());
+    }
+    if name.eq_ignore_ascii_case(TOKEN_PROVIDER_ID) {
+        return Some(values.provider_tag.unwrap_or_default().to_owned());
     }
 
     None
@@ -287,6 +301,7 @@ mod tests {
             season: None,
             episode: None,
             extension,
+            provider_tag: None,
         }
     }
 
@@ -298,6 +313,7 @@ mod tests {
             season: None,
             episode: None,
             extension,
+            provider_tag: None,
         }
     }
 
@@ -328,6 +344,7 @@ mod tests {
             season: Some(1),
             episode: Some(2),
             extension: "mkv",
+            provider_tag: None,
         };
 
         assert_eq!(
@@ -337,6 +354,55 @@ mod tests {
         assert_eq!(
             render(DEFAULT_EPISODE_TITLE, &values),
             "Firefly - S01 - E02"
+        );
+    }
+
+    #[test]
+    fn a_provider_identifier_is_dropped_into_the_name_jellyfin_reads() {
+        // The documented shape: `Title (Year) [tmdbid-NNN].ext`.
+        let values = Values {
+            title: "Serenity",
+            year: Some(2005),
+            season: None,
+            episode: None,
+            extension: "mkv",
+            provider_tag: Some("tmdbid-16320"),
+        };
+
+        assert_eq!(
+            render("%Title% (%Year%) [%ProviderId%].%FileExtension%", &values),
+            "Serenity (2005) [tmdbid-16320].mkv"
+        );
+    }
+
+    #[test]
+    fn the_brackets_around_an_identifier_are_the_pattern_s_own() {
+        // Jellyfin takes [], () or {}, so the token must not impose one.
+        let values = Values {
+            title: "Serenity",
+            year: None,
+            season: None,
+            episode: None,
+            extension: "mkv",
+            provider_tag: Some("tmdb-16320"),
+        };
+
+        assert_eq!(
+            render("%Title% {%ProviderId%}.%FileExtension%", &values),
+            "Serenity {tmdb-16320}.mkv"
+        );
+    }
+
+    #[test]
+    fn a_provider_token_with_no_identifier_expands_to_nothing() {
+        // Guarded in the interface the same way a missing year is, because
+        // `Serenity [].mkv` is not a name worth writing either.
+        assert_eq!(
+            render(
+                "%Title% [%ProviderId%].%FileExtension%",
+                &movie("Serenity", "mkv")
+            ),
+            "Serenity [].mkv"
         );
     }
 
@@ -383,6 +449,7 @@ mod tests {
             season: Some(3),
             episode: Some(4),
             extension: "mkv",
+            provider_tag: None,
         };
 
         assert_eq!(
@@ -399,6 +466,7 @@ mod tests {
             season: Some(1),
             episode: Some(11),
             extension: "mkv",
+            provider_tag: None,
         };
 
         assert_eq!(
@@ -463,6 +531,8 @@ mod tests {
 
         assert!(uses_token(DEFAULT_MOVIE_FILE, TOKEN_YEAR), "the default");
         assert!(!uses_token(DEFAULT_EPISODE_FILE, TOKEN_YEAR));
+        assert!(uses_token("[%ProviderId%]", TOKEN_PROVIDER_ID));
+        assert!(!uses_token(DEFAULT_MOVIE_FILE, TOKEN_PROVIDER_ID));
         assert!(!uses_token("", TOKEN_YEAR));
         assert!(!uses_token("Year", TOKEN_YEAR), "not a token without %");
         assert!(
@@ -563,6 +633,7 @@ mod tests {
                     season: Some(1),
                     episode: Some(1),
                     extension: "mkv",
+                    provider_tag: Some("tmdbid-680"),
                 },
             );
 

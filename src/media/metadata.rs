@@ -21,6 +21,7 @@ use super::edit::EditFields;
 use super::mkv::MkvIo;
 use super::mp4::Mp4Io;
 use super::naming::{self, Patterns};
+use super::nfo::{self, Nfo};
 
 /// The suffix given to the working copy a write is staged in.
 const TEMP_SUFFIX: &str = "vme-tmp";
@@ -112,18 +113,19 @@ pub fn summarize(outcomes: &[WriteOutcome]) -> WriteReport {
     let mut report = WriteReport::default();
 
     for outcome in outcomes {
+        // A move that happened is reported whatever else went wrong. The
+        // outcome only carries a destination once `fs::rename` returned
+        // success, so this still never claims a rename that did not happen —
+        // but a sidecar failing afterwards must not hide one that did.
+        if let Some(destination) = &outcome.renamed_to {
+            report
+                .renamed
+                .push((outcome.path.clone(), destination.clone()));
+        }
+
         match &outcome.result {
             Ok(()) => {
                 report.written += 1;
-
-                // Only a rename that actually happened is reported, so a
-                // caller never moves its own bookkeeping for a write that
-                // failed half way.
-                if let Some(destination) = &outcome.renamed_to {
-                    report
-                        .renamed
-                        .push((outcome.path.clone(), destination.clone()));
-                }
             }
             Err(error) => {
                 let name = outcome
@@ -268,6 +270,15 @@ pub struct PlannedChange {
     pub rename_to: Option<String>,
     /// Why this file cannot be renamed, when renaming was asked for.
     pub problem: Option<NameProblem>,
+    /// The sidecar to write, as the path it goes to and what it will say.
+    ///
+    /// Already rendered, because the plan is the instruction and not a hint:
+    /// what reaches the disk is what the confirmation was built from. The path
+    /// is the one the file will have *after* any rename, since that is the
+    /// name Jellyfin matches the sidecar by.
+    pub nfo: Option<(PathBuf, String)>,
+    /// Why the sidecar cannot be written, when one was asked for.
+    pub nfo_problem: Option<nfo::Problem>,
 }
 
 impl PlannedChange {
@@ -277,7 +288,17 @@ impl PlannedChange {
     /// already taken, is reported in the preview rather than attempted, so the
     /// user is not told a write will happen that will not.
     pub fn is_writable(&self) -> bool {
-        self.current.is_ok() && self.problem.is_none()
+        self.current.is_ok() && self.problem.is_none() && self.nfo_problem.is_none()
+    }
+
+    /// What this file's sidecar will be called, for display.
+    pub fn nfo_name(&self) -> Option<String> {
+        let (path, _) = self.nfo.as_ref()?;
+
+        Some(
+            path.file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
+        )
     }
 
     /// The name this file will end up with, for display.
@@ -313,6 +334,8 @@ pub fn plan(paths: &[PathBuf], fields: &EditFields, patterns: &Patterns) -> Vec<
             new_title: None,
             rename_to: None,
             problem: None,
+            nfo: None,
+            nfo_problem: None,
         })
         .collect();
 
@@ -322,73 +345,170 @@ pub fn plan(paths: &[PathBuf], fields: &EditFields, patterns: &Patterns) -> Vec<
             continue;
         }
 
-        let (new_title, rename_to, problem) = compose(&change.path, offset, fields, patterns);
-        change.new_title = new_title;
-        change.rename_to = rename_to;
-        change.problem = problem;
+        let composed = compose(&change.path, offset, fields, patterns);
+        change.new_title = composed.new_title;
+        change.rename_to = composed.rename_to;
+        change.problem = composed.problem;
+
+        if let Some(sidecar) = composed.nfo {
+            // Against the name the file will end up with, because that is
+            // what Jellyfin pairs the sidecar with.
+            let final_path = change
+                .rename_to
+                .as_deref()
+                .and_then(|name| destination_of(&change.path, name))
+                .unwrap_or_else(|| change.path.clone());
+
+            match nfo::plan_for(&sidecar, &change.path, &final_path) {
+                Some(Ok(planned)) => change.nfo = Some(planned),
+                Some(Err(problem)) => change.nfo_problem = Some(problem),
+                None => {}
+            }
+        }
+
         offset += 1;
     }
 
     flag_name_clashes(&mut changes, paths);
+    flag_sidecar_clashes(&mut changes);
     changes
 }
 
-/// The title to write, the name to rename to, and any reason it cannot be.
-fn compose(
-    path: &Path,
-    offset: usize,
-    fields: &EditFields,
-    patterns: &Patterns,
-) -> (Option<String>, Option<String>, Option<NameProblem>) {
+/// Mark every pair of files that would write the same sidecar.
+///
+/// Separate from [`flag_name_clashes`] because the clash is a different one: a
+/// sidecar is named from the video's *stem*, so `Film.mkv` and `Film.mp4` want
+/// one sidecar even though their own names never collide. Both halves are
+/// reported, for the same reason a duplicate rename reports both — the user
+/// has to see every name involved, not just the second one to ask for it.
+fn flag_sidecar_clashes(changes: &mut [PlannedChange]) {
+    let mut claimed: HashMap<PathBuf, usize> = HashMap::new();
+    let mut problems: Vec<(usize, nfo::Problem)> = Vec::new();
+
+    for (index, change) in changes.iter().enumerate() {
+        let Some((target, _)) = change.nfo.as_ref() else {
+            continue;
+        };
+
+        if let Some(first) = claimed.insert(target.clone(), index) {
+            let name = target
+                .file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned());
+
+            problems.push((first, nfo::Problem::Duplicate(name.clone())));
+            problems.push((index, nfo::Problem::Duplicate(name)));
+        }
+    }
+
+    for (index, problem) in problems {
+        if let Some(change) = changes.get_mut(index) {
+            change.nfo = None;
+            change.nfo_problem = Some(problem);
+        }
+    }
+}
+
+/// What composing the editor's values against the patterns produced for one
+/// file.
+///
+/// A struct rather than a tuple because there are now four answers, and three
+/// of them are `Option`s of similar shapes — a tuple would be a trap at every
+/// call site.
+struct Composed {
+    /// The title to write, or `None` to leave the file's own alone.
+    new_title: Option<String>,
+    /// The name to rename to, when it differs from the file's own.
+    rename_to: Option<String>,
+    /// Why the file cannot be renamed.
+    problem: Option<NameProblem>,
+    /// The sidecar's values, before its path has been decided.
+    nfo: Option<Nfo>,
+}
+
+/// Work out what the editor's values mean for one file.
+fn compose(path: &Path, offset: usize, fields: &EditFields, patterns: &Patterns) -> Composed {
     let episodic = fields.is_episodic();
     let season = fields.season().filter(|_| episodic);
     let episode = fields.episode_at(offset);
 
-    let Some(typed) = fields.title() else {
-        // Nothing to compose from: other fields may still be written, and
-        // renaming is already blocked by `EditFields::title_is_required`.
-        return (None, None, None);
-    };
+    // Held here so every rendering can borrow it: the tag is owned by the
+    // editor's fields, not by any one pattern.
+    let provider_tag = fields.provider_tag();
+    let provider_tag = provider_tag.as_deref();
+
+    // Bound once rather than per rendering, so a `Values` can borrow it.
+    let extension = extension_of(path);
 
     // The metadata title keeps the title as typed: a colon is perfectly fine
-    // inside a tag, and only a file name has to be sanitized.
-    let new_title = naming::render(
-        patterns.title_pattern(episodic),
-        &naming::Values {
-            title: typed,
-            year: fields.year(),
-            season,
-            episode,
-            extension: &extension_of(path),
+    // inside a tag, and only a file name has to be sanitized. With no title
+    // typed there is nothing to compose, and the other fields may still be
+    // written.
+    let new_title = fields
+        .title()
+        .map(|typed| {
+            naming::render(
+                patterns.title_pattern(episodic),
+                &naming::Values {
+                    title: typed,
+                    year: fields.year(),
+                    season,
+                    episode,
+                    extension: &extension,
+                    provider_tag,
+                },
+            )
+        })
+        .filter(|composed| !composed.trim().is_empty());
+
+    // Built whether or not a title was typed, because a sidecar carrying only
+    // a plot and an identifier is still worth writing.
+    let nfo = fields.write_nfo.then(|| Nfo {
+        kind: Some(nfo::Kind::for_episodic(episodic)),
+        title: new_title.clone(),
+        sort_title: fields.sort_title().map(str::to_owned),
+        year: fields.year(),
+        plot: fields.plot().map(str::to_owned),
+        genre: fields.genre,
+        provider: fields.provider_id().map(|id| (fields.provider, id)),
+        season,
+        episode,
+    });
+
+    let (rename_to, problem) = match (fields.rename_files, fields.title()) {
+        // Renaming with no title is already blocked by
+        // `EditFields::title_is_required`, so there is nothing to report.
+        (false, _) | (true, None) => (None, None),
+        (true, Some(typed)) => match naming::sanitize_title(typed) {
+            None => (None, Some(NameProblem::Unusable(typed.to_owned()))),
+            Some(safe_title) => judge_name(
+                path,
+                naming::render(
+                    patterns.file_pattern(episodic),
+                    &naming::Values {
+                        title: &safe_title,
+                        year: fields.year(),
+                        season,
+                        episode,
+                        extension: &extension,
+                        provider_tag,
+                    },
+                ),
+            ),
         },
-    );
-    let new_title = (!new_title.trim().is_empty()).then_some(new_title);
-
-    if !fields.rename_files {
-        return (new_title, None, None);
-    }
-
-    let Some(safe_title) = naming::sanitize_title(typed) else {
-        return (
-            new_title,
-            None,
-            Some(NameProblem::Unusable(typed.to_owned())),
-        );
     };
 
-    let rendered = naming::render(
-        patterns.file_pattern(episodic),
-        &naming::Values {
-            title: &safe_title,
-            year: fields.year(),
-            season,
-            episode,
-            extension: &extension_of(path),
-        },
-    );
+    Composed {
+        new_title,
+        rename_to,
+        problem,
+        nfo,
+    }
+}
 
+/// Whether `rendered` can be this file's new name, or why it cannot.
+fn judge_name(path: &Path, rendered: String) -> (Option<String>, Option<NameProblem>) {
     if !naming::is_safe_file_name(&rendered) {
-        return (new_title, None, Some(NameProblem::Unusable(rendered)));
+        return (None, Some(NameProblem::Unusable(rendered)));
     }
 
     // A file already correctly named is not a rename, so re-running the same
@@ -397,7 +517,7 @@ fn compose(
         .file_name()
         .is_some_and(|current| current.to_string_lossy() == rendered);
 
-    (new_title, (!unchanged).then_some(rendered), None)
+    ((!unchanged).then_some(rendered), None)
 }
 
 /// Mark every planned rename that two files would both claim, or that a file
@@ -471,14 +591,11 @@ pub fn apply(changes: &[PlannedChange], fields: &EditFields) -> Vec<WriteOutcome
         .iter()
         .filter(|change| change.is_writable())
         .map(|change| {
-            let result = apply_one(change, fields);
-
-            // A rename is only claimed once it has happened, which is why the
-            // destination is read back from the outcome and not from the plan.
-            let renamed_to = match (&result, change.rename_to.as_deref()) {
-                (Ok(()), Some(name)) => destination_of(&change.path, name),
-                _ => None,
-            };
+            // `apply_one` reports the move itself, rather than it being
+            // inferred from the plan, because a step after the rename can
+            // fail: the file has still moved, and the caller's view of the
+            // library is keyed by path.
+            let (renamed_to, result) = apply_one(change, fields);
 
             WriteOutcome {
                 path: change.path.clone(),
@@ -494,25 +611,48 @@ fn destination_of(path: &Path, new_name: &str) -> Option<PathBuf> {
     Some(path.parent()?.join(new_name))
 }
 
-/// Write one file's tags and then, if asked, rename it.
+/// Write one file's tags, rename it if asked, then write its sidecar.
+///
+/// Returns where the file ended up as well as whether every step succeeded.
+/// The two are separate answers: the sidecar is written after the rename, so a
+/// sidecar failure has to report a move that already happened or the library
+/// would be left pointing at a path that no longer exists.
 ///
 /// Tags first: that write is staged and atomic, and it is the one most likely
 /// to be refused. Failing there leaves the file's name untouched, which is a
 /// far less confusing state to recover from than a renamed file with stale
-/// metadata.
-fn apply_one(change: &PlannedChange, fields: &EditFields) -> Result<(), MetadataError> {
+/// metadata. The sidecar is last because its name is the one the rename just
+/// gave the file, and because it is the only step a user could redo by hand.
+fn apply_one(
+    change: &PlannedChange,
+    fields: &EditFields,
+) -> (Option<PathBuf>, Result<(), MetadataError>) {
     let mut per_file = fields.clone();
 
     // The typed title was only ever the input to the pattern; the composed
     // title is what belongs in the file. An absent one leaves the tag alone.
     per_file.title = change.new_title.clone().unwrap_or_default();
 
-    write(&change.path, &per_file)?;
-
-    match change.rename_to.as_deref() {
-        Some(name) => rename(&change.path, name),
-        None => Ok(()),
+    if let Err(error) = write(&change.path, &per_file) {
+        return (None, Err(error));
     }
+
+    let mut moved = None;
+    if let Some(name) = change.rename_to.as_deref() {
+        if let Err(error) = rename(&change.path, name) {
+            return (None, Err(error));
+        }
+
+        moved = destination_of(&change.path, name);
+    }
+
+    if let Some((target, contents)) = change.nfo.as_ref()
+        && let Err(error) = nfo::write(target, contents)
+    {
+        return (moved, Err(MetadataError::Io(error.to_string())));
+    }
+
+    (moved, Ok(()))
 }
 
 /// Rename a file within its own directory.
@@ -1142,6 +1282,8 @@ mod tests {
             new_title: title.map(str::to_owned),
             rename_to: None,
             problem: None,
+            nfo: None,
+            nfo_problem: None,
         }
     }
 
@@ -1343,6 +1485,273 @@ mod tests {
             read(&renamed).expect("read back").title.as_deref(),
             Some("Face/Off: The Movie")
         );
+    }
+
+    // ---------- sidecars ----------
+
+    /// Fields that write a sidecar, with the things only a sidecar carries.
+    fn sidecar_fields(title: &str) -> EditFields {
+        let mut fields = EditFields::default();
+        fields.set_title(title);
+        fields.set_year("1982");
+        fields.set_write_nfo(true);
+        fields.set_plot("A blade runner hunts replicants.");
+        fields.set_sort_title("Blade Runner");
+        fields.set_provider_id("78");
+        fields
+    }
+
+    #[test]
+    fn a_sidecar_is_planned_beside_the_file_and_written_on_apply() {
+        let scratch = Scratch::new("nfo-write");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = sidecar_fields("Blade Runner");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        assert_eq!(changes[0].nfo_name().as_deref(), Some("sample.nfo"));
+        assert!(changes[0].is_writable());
+
+        let outcomes = apply(&changes, &fields);
+        assert_eq!(outcomes[0].result, Ok(()));
+
+        let sidecar = scratch.path("sample.nfo");
+        let written = fs::read_to_string(&sidecar).expect("the sidecar should exist");
+
+        assert!(written.contains("<movie>"), "{written}");
+        assert!(written.contains("<title>Blade Runner</title>"), "{written}");
+        assert!(
+            written.contains("<sorttitle>Blade Runner</sorttitle>"),
+            "{written}"
+        );
+        assert!(written.contains("<year>1982</year>"), "{written}");
+        assert!(
+            written.contains("<plot>A blade runner hunts replicants.</plot>"),
+            "{written}"
+        );
+        assert!(
+            written.contains("<uniqueid type=\"tmdb\">78</uniqueid>"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_takes_the_name_the_rename_gives_the_file() {
+        // It has to: Jellyfin pairs a sidecar with the video by name, so one
+        // written under the old name would be read for nothing.
+        let scratch = Scratch::new("nfo-renamed");
+        let path = scratch.copy_in("sample.mkv");
+        let mut fields = sidecar_fields("Blade Runner");
+        fields.set_rename_files(true);
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        assert_eq!(
+            changes[0].nfo_name().as_deref(),
+            Some("Blade Runner (1982).nfo")
+        );
+
+        let outcomes = apply(&changes, &fields);
+        assert_eq!(outcomes[0].result, Ok(()));
+
+        assert!(scratch.path("Blade Runner (1982).mkv").is_file());
+        assert!(scratch.path("Blade Runner (1982).nfo").is_file());
+        assert!(!scratch.path("sample.nfo").exists(), "not the old name");
+    }
+
+    #[test]
+    fn a_sidecar_somebody_else_wrote_is_refused_rather_than_replaced() {
+        // It may hold a hand-curated plot and a full cast. Replacing it with
+        // this application's handful of fields would be a silent loss.
+        let scratch = Scratch::new("nfo-taken");
+        let path = scratch.copy_in("sample.mkv");
+        let mut fields = sidecar_fields("Blade Runner");
+        fields.set_rename_files(true);
+
+        let occupied = scratch.path("Blade Runner (1982).nfo");
+        fs::write(&occupied, b"<movie><plot>mine</plot></movie>").expect("occupy the name");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert!(!changes[0].is_writable());
+        assert!(matches!(
+            changes[0].nfo_problem,
+            Some(nfo::Problem::Exists(_))
+        ));
+
+        let outcomes = apply(&changes, &fields);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(
+            fs::read(&occupied).expect("still there"),
+            b"<movie><plot>mine</plot></movie>",
+            "an existing sidecar must never be overwritten"
+        );
+        assert!(path.is_file(), "and the video must not have moved either");
+    }
+
+    #[test]
+    fn this_application_s_own_sidecar_is_replaced_without_complaint() {
+        // Re-running the same edit has to work, or the feature would be
+        // write-once. The sidecar beside the file as it stands is ours.
+        let scratch = Scratch::new("nfo-rewrite");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = sidecar_fields("Blade Runner");
+
+        let first = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+        assert_eq!(apply(&first, &fields)[0].result, Ok(()));
+
+        let again = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert_eq!(again[0].nfo_problem, None);
+        assert!(again[0].is_writable());
+        assert_eq!(apply(&again, &fields)[0].result, Ok(()));
+    }
+
+    #[test]
+    fn each_episode_sidecar_carries_that_episode_s_own_number() {
+        let scratch = Scratch::new("nfo-episode");
+        let first = scratch.copy_in("sample.mkv");
+        let second = scratch.copy_in("silent.mp4");
+
+        let mut fields = series_fields("Firefly", "1", "1");
+        fields.set_write_nfo(true);
+
+        let changes = plan(&[first, second], &fields, &Patterns::default());
+        let outcomes = apply(&changes, &fields);
+        assert!(
+            outcomes.iter().all(|outcome| outcome.result.is_ok()),
+            "{outcomes:?}"
+        );
+
+        let one = fs::read_to_string(scratch.path("sample.nfo")).expect("the first sidecar");
+        assert!(one.contains("<episodedetails>"), "{one}");
+        assert!(one.contains("<season>1</season>"), "{one}");
+        assert!(one.contains("<episode>1</episode>"), "{one}");
+        assert!(one.contains("<title>Firefly - S01 - E01</title>"), "{one}");
+
+        // Numbered one further on, exactly as the sequence promises.
+        let two = fs::read_to_string(scratch.path("silent.nfo")).expect("the second sidecar");
+        assert!(two.contains("<episode>2</episode>"), "{two}");
+    }
+
+    #[test]
+    fn two_rips_of_one_film_cannot_share_a_sidecar() {
+        // `sample.mkv` and `sample.mp4` do not clash as videos, because the
+        // extension keeps them apart. Their sidecars drop the extension, so
+        // they do, and one would quietly overwrite the other.
+        let scratch = Scratch::new("nfo-same-stem");
+        let mkv = scratch.copy_in("sample.mkv");
+        let mp4 = scratch.copy_in("sample.mp4");
+
+        let fields = sidecar_fields("Blade Runner");
+        let changes = plan(&[mkv.clone(), mp4.clone()], &fields, &Patterns::default());
+
+        assert!(
+            changes.iter().all(|change| !change.is_writable()),
+            "both halves of the clash must be reported"
+        );
+        for change in &changes {
+            assert!(matches!(
+                change.nfo_problem,
+                Some(nfo::Problem::Duplicate(_))
+            ));
+            assert_eq!(change.nfo, None, "and neither may still be planned");
+        }
+
+        let outcomes = apply(&changes, &fields);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(!scratch.path("sample.nfo").exists());
+    }
+
+    #[test]
+    fn renaming_separates_two_rips_that_would_otherwise_clash() {
+        // The same two files, renamed: the pattern gives each its own name,
+        // so each gets its own sidecar and nothing is refused.
+        let scratch = Scratch::new("nfo-same-stem-renamed");
+        let mkv = scratch.copy_in("sample.mkv");
+        let mp4 = scratch.copy_in("sample.mp4");
+
+        let mut fields = series_fields("Firefly", "1", "1");
+        fields.set_write_nfo(true);
+        fields.set_rename_files(true);
+
+        let changes = plan(&[mkv, mp4], &fields, &Patterns::default());
+
+        assert!(
+            changes.iter().all(PlannedChange::is_writable),
+            "{changes:?}"
+        );
+        assert_eq!(
+            changes[0].nfo_name().as_deref(),
+            Some("Firefly - S01 - E01.nfo")
+        );
+        assert_eq!(
+            changes[1].nfo_name().as_deref(),
+            Some("Firefly - S01 - E02.nfo")
+        );
+    }
+
+    #[test]
+    fn no_sidecar_is_written_when_the_switch_is_off() {
+        let scratch = Scratch::new("nfo-off");
+        let path = scratch.copy_in("sample.mkv");
+        let fields = renaming_fields("Blade Runner");
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert_eq!(changes[0].nfo, None);
+        assert_eq!(changes[0].nfo_name(), None);
+
+        let outcomes = apply(&changes, &fields);
+        assert_eq!(outcomes[0].result, Ok(()));
+        assert!(!scratch.path("Blade Runner (1982).nfo").exists());
+    }
+
+    #[test]
+    fn a_sidecar_with_nothing_to_say_is_not_written() {
+        // Local metadata outranks TMDb, so an empty sidecar would stop
+        // Jellyfin filling the gaps rather than merely saying nothing.
+        let scratch = Scratch::new("nfo-empty");
+        let path = scratch.copy_in("sample.mkv");
+
+        let mut fields = EditFields::default();
+        fields.set_write_nfo(true);
+
+        let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        assert_eq!(changes[0].nfo, None);
+        assert!(changes[0].is_writable());
+
+        let _ = apply(&changes, &fields);
+        assert!(!scratch.path("sample.nfo").exists());
+    }
+
+    #[test]
+    fn a_sidecar_write_that_fails_still_reports_where_the_file_went() {
+        // The rename happened. The caller's grid and ticks are keyed by path,
+        // so hiding the move would leave a row pointing at nothing.
+        let scratch = Scratch::new("nfo-fails-after-rename");
+        let path = scratch.copy_in("sample.mkv");
+        let mut fields = sidecar_fields("Blade Runner");
+        fields.set_rename_files(true);
+
+        let mut changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
+
+        // Aim the sidecar at a directory, which cannot be written as a file.
+        let blocked = scratch.path("a-directory");
+        fs::create_dir_all(&blocked).expect("a directory in the way");
+        changes[0].nfo = Some((blocked, "<movie/>".to_owned()));
+
+        let outcomes = apply(&changes, &fields);
+
+        assert!(outcomes[0].result.is_err(), "{outcomes:?}");
+        assert_eq!(
+            outcomes[0].renamed_to.as_deref(),
+            Some(scratch.path("Blade Runner (1982).mkv").as_path()),
+            "the move has to be reported even though the sidecar failed"
+        );
+
+        let report = summarize(&outcomes);
+        assert_eq!(report.written, 0);
+        assert_eq!(report.renamed.len(), 1);
     }
 
     #[test]
