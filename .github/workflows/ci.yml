@@ -23,17 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # libcosmic links against Wayland, xkbcommon and libdrm, and drm-sys
-      # generates bindings with bindgen, which needs clang.
+      # The package list, and why each one is needed, live in the script. It
+      # also repairs a runner that comes up with no Ubuntu archive in its apt
+      # sources, which has happened and which a bare `apt-get update` reports
+      # as a missing dependency rather than as the broken image it is.
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            clang \
-            libdrm-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            pkg-config
+        run: .github/scripts/install-system-deps.sh
 
       # The version and components come from rust-toolchain.toml, so CI cannot
       # drift onto a newer stable and start failing pedantic lints that the
