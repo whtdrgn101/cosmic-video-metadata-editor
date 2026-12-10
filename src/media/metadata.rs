@@ -356,6 +356,7 @@ fn compose(
         patterns.title_pattern(episodic),
         &naming::Values {
             title: typed,
+            year: fields.year(),
             season,
             episode,
             extension: &extension_of(path),
@@ -379,6 +380,7 @@ fn compose(
         patterns.file_pattern(episodic),
         &naming::Values {
             title: &safe_title,
+            year: fields.year(),
             season,
             episode,
             extension: &extension_of(path),
@@ -1264,9 +1266,14 @@ mod tests {
     // ---------- renaming ----------
 
     /// Fields that rename as well as retag.
+    ///
+    /// A year is set because the default film pattern asks for one; without it
+    /// every name here would come out as `Title ().mkv`, which is exactly what
+    /// `AppModel::year_is_required` stops the user from reaching.
     fn renaming_fields(title: &str) -> EditFields {
         let mut fields = EditFields::default();
         fields.set_title(title);
+        fields.set_year("1982");
         fields.set_rename_files(true);
         fields
     }
@@ -1278,12 +1285,12 @@ mod tests {
         let fields = renaming_fields("Blade Runner");
 
         let changes = plan(std::slice::from_ref(&path), &fields, &Patterns::default());
-        assert_eq!(changes[0].new_name(), Some("Blade Runner.mkv"));
+        assert_eq!(changes[0].new_name(), Some("Blade Runner (1982).mkv"));
 
         let outcomes = apply(&changes, &fields);
         assert_eq!(outcomes[0].result, Ok(()));
 
-        let renamed = scratch.path("Blade Runner.mkv");
+        let renamed = scratch.path("Blade Runner (1982).mkv");
         assert!(renamed.is_file(), "the new name should exist");
         assert!(!path.exists(), "the old name should be gone");
         assert_eq!(
@@ -1325,12 +1332,12 @@ mod tests {
 
         // The tag keeps the punctuation; only the file name loses it.
         assert_eq!(changes[0].new_title.as_deref(), Some("Face/Off: The Movie"));
-        assert_eq!(changes[0].new_name(), Some("Face Off The Movie.mkv"));
+        assert_eq!(changes[0].new_name(), Some("Face Off The Movie (1982).mkv"));
 
         let outcomes = apply(&changes, &fields);
         assert_eq!(outcomes[0].result, Ok(()));
 
-        let renamed = scratch.path("Face Off The Movie.mkv");
+        let renamed = scratch.path("Face Off The Movie (1982).mkv");
         assert!(renamed.is_file());
         assert_eq!(
             read(&renamed).expect("read back").title.as_deref(),
@@ -1342,7 +1349,7 @@ mod tests {
     fn a_file_already_correctly_named_is_not_renamed() {
         let scratch = Scratch::new("rename-noop");
         let original = scratch.copy_in("sample.mkv");
-        let path = scratch.path("Blade Runner.mkv");
+        let path = scratch.path("Blade Runner (1982).mkv");
         fs::rename(&original, &path).expect("stage the file under its final name");
 
         let fields = renaming_fields("Blade Runner");
@@ -1389,7 +1396,7 @@ mod tests {
     fn renaming_onto_a_file_that_is_not_in_the_selection_is_refused() {
         let scratch = Scratch::new("rename-taken");
         let path = scratch.copy_in("sample.mkv");
-        let occupied = scratch.path("Blade Runner.mkv");
+        let occupied = scratch.path("Blade Runner (1982).mkv");
         fs::write(&occupied, b"not a video, but it is in the way").expect("occupy the name");
 
         let fields = renaming_fields("Blade Runner");
@@ -1497,7 +1504,7 @@ mod tests {
         assert_eq!(outcomes[0].result, Ok(()));
         assert_eq!(
             outcomes[0].renamed_to.as_deref(),
-            Some(scratch.path("Blade Runner.mkv").as_path())
+            Some(scratch.path("Blade Runner (1982).mkv").as_path())
         );
 
         let report = summarize(&outcomes);

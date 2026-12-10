@@ -18,7 +18,8 @@ dependency.
 **Current state:** folder selection, file discovery, ticking files in the grid,
 the metadata editor panel (title, year, genre), **writing** title, year and
 genre to MP4/M4V and MKV/WebM files, **series sequencing** (season plus a
-starting episode, numbered one per file), **file renaming** from a pattern, and
+starting episode, numbered one per file), **file renaming** from a pattern
+(including `%Year%`, for Jellyfin's `Title (Year)` convention), and
 a **settings page** for the four naming patterns all work, behind a confirmation
 that shows what each file holds now and what it will be called. Reading tags
 back is implemented and is what the preview is built from. Not implemented:
@@ -155,9 +156,6 @@ What is deliberately left uncovered, and why:
 - `Message::LaunchUrl` — calls `open::that_detached`, which would launch a
   browser.
 - `update_title`'s window-id branch — needs a mapped window.
-- The `else` arm of `Message::ToggleContextPage` — unreachable while
-  `ContextPage` has a single variant. It becomes live with the second context
-  page; leave it.
 
 When adding a message, add a test for it in the same change. The editor's
 enabling rules are pinned by `update_needs_both_a_ticked_file_and_a_filled_field`
@@ -222,9 +220,9 @@ file.
 
 ### Naming patterns
 
-`media/naming.rs` owns the pattern language: `%Title%`, `%Season%`, `%Episode%`
-and `%FileExtension%`, matched case-insensitively. Four patterns are stored in
-`Config` as separate `String` fields — film title, episode title, film file
+`media/naming.rs` owns the pattern language: `%Title%`, `%Year%`, `%Season%`,
+`%Episode%` and `%FileExtension%`, matched case-insensitively. Four patterns
+are stored in `Config` as separate `String` fields — film title, episode title, film file
 name, episode file name — and surfaced by the settings page through the
 `PatternField` enum in `app.rs`, so adding a pattern is a variant rather than
 four new messages.
@@ -245,6 +243,21 @@ Rules worth keeping:
 - **`is_safe_file_name` is checked on the whole expanded name**, not only the
   title, because the patterns themselves are user-editable: a pattern of
   `../%Title%.%FileExtension%` would otherwise move the file out of its folder.
+- **The film file name default carries the year**:
+  `%Title% (%Year%).%FileExtension%`, because that is how Jellyfin identifies a
+  film. It is the only default that asks for a field the user may not have
+  filled in, which is what the rule below is for. Note that changing a default
+  reaches an existing install only through **Restore defaults** — every pattern
+  already in `cosmic-config` keeps its stored value.
+- **A pattern that asks for a value the user has not given blocks the write.**
+  `%Year%` exists for Jellyfin, which matches a film on `Title (Year)` in the
+  file name — and a missing year would expand to nothing and leave
+  `Serenity ().mkv`. `naming::uses_token` is what asks, and
+  `AppModel::year_is_required` only asks about the patterns that will actually
+  be applied: the title pattern needs a title to compose from, the file pattern
+  needs renaming to be on. A half-typed year is left to the field's own range
+  error rather than reported twice. The same shape is what any future token
+  with no sensible empty form should use.
 
 ### Renaming never overwrites
 
@@ -369,6 +382,14 @@ These cost time to rediscover:
 - Quitting closes the main window (`iced::window::close`) rather than calling
   `iced::exit` outright, so the runtime performs its usual shutdown. `exit` is
   only the fallback for when no window is mapped, which is the case under test.
+- **Settings and About are header-bar icon buttons, not menu entries.**
+  `header_end` returns a gear (`emblem-system-symbolic`) and a question mark
+  (`help-about-symbolic`), each opening its `ContextPage`; there is no View
+  menu. A second press closes the drawer, because `toggle_context_page` reads
+  asking for the page already showing as asking to put it away, and
+  `AppModel::drawer_button` marks the button selected while that page is up.
+  `MenuAction` therefore holds no `About` or `Settings` variant — anything
+  reachable only from the header bar sends its `Message` directly.
 - Keyboard shortcuts are not wired up by the menu bar. `KEY_BINDS` is consulted
   both by `menu::items` (to draw the accelerator) and by an
   `iced::event::listen_with` subscription (to act on it). That subscription only
@@ -487,6 +508,28 @@ The fallback, if `fastmkv` turns out to be a dead end, is to shell out to
 prototype did — a documented runtime requirement, detected at startup, with MKV
 writes disabled with a clear reason rather than failing at write time. Because
 everything sits behind `ContainerIo`, that swap is one module.
+
+### What the backends can reach, for the fields not yet added (checked 2026-12-10)
+
+Established by reading the two backends, not from the formats on paper. These
+are the constraints any new field has to be designed around:
+
+- **`fastmkv` writes every tag at `TargetTypeValue = 50`** (movie/episode level)
+  and its `Targets` is read-only — `edit::new_tag` hard-codes 50. So
+  movie-level tags (`SUMMARY`, `DIRECTOR`, `IMDB`, `PART_NUMBER`, …) are free,
+  but **season (level 60) and collection (level 70) cannot be written at all**
+  without patching `fastmkv`. That is the real reason collection fields are
+  still unimplemented, and season has no spec-correct home in MKV.
+- **`fastmkv::set` keeps one value per tag name** — the first match takes it and
+  the rest are removed. A multi-value field (cast, writers) therefore has to be
+  one delimited string, not repeated `SimpleTag`s.
+- **`lofty`'s generic `Tag` already maps, for MP4:** `tvsh` (ShowName), `desc`
+  and `ldes` (Description), `©cmt`, `©dir` (Director), `©ART`, `©alb`, `sonm`
+  (TrackTitleSortOrder), `trkn`, `disk`, `cprt`, `©lyr`.
+- **It maps no `stik`, `tvsn`, `tves` or `tvnn`.** Reaching those means going
+  through `lofty::mp4::Ilst` and `AtomIdent::Fourcc` instead of the generic
+  `Tag` — a contained change to `media/mp4.rs`, and the only way to make an
+  Apple-family player treat a file as a TV show rather than music video.
 
 The author has also raised writing a Matroska library of their own. The same
 trait boundary is what makes that a drop-in replacement rather than a rewrite.

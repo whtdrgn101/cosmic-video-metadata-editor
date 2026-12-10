@@ -22,7 +22,7 @@ Version 1.0. The whole workflow the application set out to cover is in place:
 - Number a ticked selection as a series: set the season and the episode to start
   from, and each file gets the next episode number
 - Rename files to match the title being written
-- Adjust the naming patterns in Settings
+- Adjust the naming patterns in Settings, reached by the gear in the header bar
 - Write those values to the ticked MP4 and MKV files, after a confirmation that
   shows what each file holds now and what it will be called
 - Remember the last folder, the recursion preference and the naming patterns
@@ -106,13 +106,22 @@ Four patterns live in **Settings**, and each can be edited:
 | --- | --- |
 | Film title | `%Title%` |
 | Episode title | `%Title% - S%Season% - E%Episode%` |
-| Film file name | `%Title%.%FileExtension%` |
+| Film file name | `%Title% (%Year%).%FileExtension%` |
 | Episode file name | `%Title% - S%Season% - E%Episode%.%FileExtension%` |
 
-The tokens are `%Title%`, `%Season%`, `%Episode%` and `%FileExtension%`, and
-their case does not matter. Rearranging them is enough to match another
-convention — `S%Season%E%Episode% - %Title%.%FileExtension%` produces
-`S01E02 - Firefly.mkv`.
+The tokens are `%Title%`, `%Year%`, `%Season%`, `%Episode%` and
+`%FileExtension%`, and their case does not matter. Rearranging them is enough to
+match another convention — `S%Season%E%Episode% - %Title%.%FileExtension%`
+produces `S01E02 - Firefly.mkv`.
+
+Jellyfin matches a film on the year in its file name, which is why the film
+default carries one: `Serenity` lands as `Serenity (2005).mkv`. A pattern that
+asks for the year will not let you write until the year field is filled in,
+rather than producing `Serenity ().mkv`. Set **Film file name** to
+`%Title%.%FileExtension%` if you would rather name films by title alone.
+
+Changing a default only affects a fresh install, or one where you have pressed
+**Restore defaults**: a pattern you have already got stored stays as it is.
 
 A token that is not recognized is left in the name as written, so a typo shows
 up in the confirmation rather than quietly disappearing. A pattern left empty

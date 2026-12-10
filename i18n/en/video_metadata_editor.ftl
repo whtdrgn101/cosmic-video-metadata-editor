@@ -3,12 +3,11 @@ app-comment = Allows the editing of movie and tv-series metadata for video files
 app-keywords = video;metadata;media;movies;tv;mkv;mp4;
 git-description = Git commit {$hash} on {$date}
 
-## Menus
+## Header bar
 
 about = About
 file = File
 repository = Repository
-view = View
 
 ## Library
 
@@ -81,6 +80,7 @@ rename-files = Rename files to match
 rename-note = Each file is renamed to match the title being written.
 needs-title = Enter a title: the name is built from it.
 title-unusable = This title cannot be turned into a file name.
+needs-year = Enter a year: the naming pattern in use includes one.
 needs-numbers = Enter a season and the episode to start from.
 sequence-too-long = Too many files to number: the sequence would pass episode { $max }.
 

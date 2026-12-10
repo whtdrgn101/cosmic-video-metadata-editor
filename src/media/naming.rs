@@ -14,6 +14,13 @@
 /// The title the user typed.
 pub const TOKEN_TITLE: &str = "Title";
 
+/// The release year, unpadded.
+///
+/// A year is four digits already, so padding it would be meaningless; and a
+/// year that was typed as `0999` never reaches here, because
+/// [`crate::media::EditFields::year`] refuses anything outside its range.
+pub const TOKEN_YEAR: &str = "Year";
+
 /// The season number, zero-padded.
 pub const TOKEN_SEASON: &str = "Season";
 
@@ -24,7 +31,13 @@ pub const TOKEN_EPISODE: &str = "Episode";
 pub const TOKEN_EXTENSION: &str = "FileExtension";
 
 /// Every token a pattern may use, for the settings page to list.
-pub const TOKENS: &[&str] = &[TOKEN_TITLE, TOKEN_SEASON, TOKEN_EPISODE, TOKEN_EXTENSION];
+pub const TOKENS: &[&str] = &[
+    TOKEN_TITLE,
+    TOKEN_YEAR,
+    TOKEN_SEASON,
+    TOKEN_EPISODE,
+    TOKEN_EXTENSION,
+];
 
 /// The metadata title of a film: just the title as typed.
 pub const DEFAULT_MOVIE_TITLE: &str = "%Title%";
@@ -33,7 +46,12 @@ pub const DEFAULT_MOVIE_TITLE: &str = "%Title%";
 pub const DEFAULT_EPISODE_TITLE: &str = "%Title% - S%Season% - E%Episode%";
 
 /// The file name of a film.
-pub const DEFAULT_MOVIE_FILE: &str = "%Title%.%FileExtension%";
+///
+/// Parenthesized year, because that is how Jellyfin identifies a film from its
+/// file name. It is the one default that asks for a field the user may not have
+/// filled in; `AppModel::year_is_required` is what makes that a refusal with a
+/// reason rather than a name like `Serenity ().mkv`.
+pub const DEFAULT_MOVIE_FILE: &str = "%Title% (%Year%).%FileExtension%";
 
 /// The file name of an episode.
 pub const DEFAULT_EPISODE_FILE: &str = "%Title% - S%Season% - E%Episode%.%FileExtension%";
@@ -106,6 +124,10 @@ impl Patterns {
 pub struct Values<'a> {
     /// The title, already sanitized when it is headed for a file name.
     pub title: &'a str,
+    /// The release year, when the editor has one.
+    ///
+    /// Jellyfin matches a film by `Title (Year)`, which is what this is for.
+    pub year: Option<u16>,
     /// This file's season, when the selection is sequenced as a series.
     pub season: Option<u16>,
     /// This file's episode, when the selection is sequenced as a series.
@@ -158,6 +180,9 @@ fn substitute(name: &str, values: &Values<'_>) -> Option<String> {
     if name.eq_ignore_ascii_case(TOKEN_TITLE) {
         return Some(values.title.to_owned());
     }
+    if name.eq_ignore_ascii_case(TOKEN_YEAR) {
+        return Some(values.year.map_or_default(|year| year.to_string()));
+    }
     if name.eq_ignore_ascii_case(TOKEN_SEASON) {
         return Some(values.season.map_or_default(pad));
     }
@@ -169,6 +194,34 @@ fn substitute(name: &str, values: &Values<'_>) -> Option<String> {
     }
 
     None
+}
+
+/// Whether `pattern` asks for `token`.
+///
+/// Scanned the same way [`render`] scans, so the answer is exactly whether
+/// that token would be substituted. The caller is the one that cares: a
+/// pattern naming a value the user has not supplied expands to nothing, and
+/// `Serenity ().mkv` is not a file name worth writing.
+#[must_use]
+pub fn uses_token(pattern: &str, token: &str) -> bool {
+    let mut rest = pattern;
+
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+
+        // An unterminated `%` is literal text; there is no token after it.
+        let Some(end) = after.find('%') else {
+            return false;
+        };
+
+        if after[..end].eq_ignore_ascii_case(token) {
+            return true;
+        }
+
+        rest = &after[end + 1..];
+    }
+
+    false
 }
 
 /// A number zero-padded to [`NUMBER_WIDTH`], so a listing sorts correctly.
@@ -230,6 +283,18 @@ mod tests {
     fn movie<'a>(title: &'a str, extension: &'a str) -> Values<'a> {
         Values {
             title,
+            year: None,
+            season: None,
+            episode: None,
+            extension,
+        }
+    }
+
+    /// The values for a film that has a year, as Jellyfin wants one.
+    fn dated<'a>(title: &'a str, year: u16, extension: &'a str) -> Values<'a> {
+        Values {
+            title,
+            year: Some(year),
             season: None,
             episode: None,
             extension,
@@ -245,7 +310,10 @@ mod tests {
             patterns.title_pattern(true),
             "%Title% - S%Season% - E%Episode%"
         );
-        assert_eq!(patterns.file_pattern(false), "%Title%.%FileExtension%");
+        assert_eq!(
+            patterns.file_pattern(false),
+            "%Title% (%Year%).%FileExtension%"
+        );
         assert_eq!(
             patterns.file_pattern(true),
             "%Title% - S%Season% - E%Episode%.%FileExtension%"
@@ -256,6 +324,7 @@ mod tests {
     fn an_episode_name_is_zero_padded_so_a_listing_sorts() {
         let values = Values {
             title: "Firefly",
+            year: None,
             season: Some(1),
             episode: Some(2),
             extension: "mkv",
@@ -272,6 +341,19 @@ mod tests {
     }
 
     #[test]
+    fn a_year_token_with_no_year_expands_to_nothing() {
+        // Which is why `AppModel::year_is_required` refuses to let it happen:
+        // the name this leaves behind is not one to write.
+        assert_eq!(
+            render(
+                "%Title% (%Year%).%FileExtension%",
+                &movie("Serenity", "mkv")
+            ),
+            "Serenity ().mkv"
+        );
+    }
+
+    #[test]
     fn a_number_wider_than_the_pad_keeps_its_own_width() {
         assert_eq!(pad(0), "00");
         assert_eq!(pad(9), "09");
@@ -281,13 +363,14 @@ mod tests {
     }
 
     #[test]
-    fn a_film_uses_the_title_alone() {
+    fn a_film_is_named_for_its_title_and_year() {
         assert_eq!(
-            render(DEFAULT_MOVIE_FILE, &movie("Serenity", "mp4")),
-            "Serenity.mp4"
+            render(DEFAULT_MOVIE_FILE, &dated("Serenity", 2005, "mp4")),
+            "Serenity (2005).mp4"
         );
+        // The tag is the title alone; only the file name carries the year.
         assert_eq!(
-            render(DEFAULT_MOVIE_TITLE, &movie("Serenity", "mp4")),
+            render(DEFAULT_MOVIE_TITLE, &dated("Serenity", 2005, "mp4")),
             "Serenity"
         );
     }
@@ -296,6 +379,7 @@ mod tests {
     fn token_names_are_matched_whatever_their_case() {
         let values = Values {
             title: "Firefly",
+            year: None,
             season: Some(3),
             episode: Some(4),
             extension: "mkv",
@@ -311,6 +395,7 @@ mod tests {
     fn a_plex_style_pattern_works_from_the_same_tokens() {
         let values = Values {
             title: "Firefly",
+            year: None,
             season: Some(1),
             episode: Some(11),
             extension: "mkv",
@@ -345,6 +430,45 @@ mod tests {
             "fixed name.mkv"
         );
         assert_eq!(render("", &movie("x", "mkv")), "");
+    }
+
+    #[test]
+    fn a_year_can_be_parenthesized_the_way_jellyfin_wants_it() {
+        assert_eq!(
+            render(
+                "%Title% (%Year%).%FileExtension%",
+                &dated("Serenity", 2005, "mkv")
+            ),
+            "Serenity (2005).mkv"
+        );
+        assert_eq!(
+            render("%Title% (%Year%)", &dated("Serenity", 2005, "mkv")),
+            "Serenity (2005)"
+        );
+    }
+
+    #[test]
+    fn a_year_is_written_as_typed_rather_than_padded() {
+        // Four digits already; padding would be meaningless, and a year the
+        // editor would accept cannot be narrower.
+        assert_eq!(render("%Year%", &dated("x", 1888, "mkv")), "1888");
+        assert_eq!(render("%Year%", &dated("x", 2999, "mkv")), "2999");
+    }
+
+    #[test]
+    fn a_pattern_is_asked_whether_it_wants_a_token() {
+        assert!(uses_token("%Title% (%Year%).%FileExtension%", TOKEN_YEAR));
+        assert!(uses_token("%year%", TOKEN_YEAR), "case is ignored");
+        assert!(uses_token("%Title% %Year%", TOKEN_YEAR));
+
+        assert!(uses_token(DEFAULT_MOVIE_FILE, TOKEN_YEAR), "the default");
+        assert!(!uses_token(DEFAULT_EPISODE_FILE, TOKEN_YEAR));
+        assert!(!uses_token("", TOKEN_YEAR));
+        assert!(!uses_token("Year", TOKEN_YEAR), "not a token without %");
+        assert!(
+            !uses_token("%Title% 50% Year%", TOKEN_YEAR),
+            "the %…% pairs here are %Title% and % Year%, neither of them Year"
+        );
     }
 
     #[test]
@@ -387,8 +511,8 @@ mod tests {
 
         let sanitized = sanitize_title("Doctor Who.").unwrap_or_default();
         assert_eq!(
-            render(DEFAULT_MOVIE_FILE, &movie(&sanitized, "mkv")),
-            "Doctor Who.mkv"
+            render(DEFAULT_MOVIE_FILE, &dated(&sanitized, 2005, "mkv")),
+            "Doctor Who (2005).mkv"
         );
     }
 
@@ -435,6 +559,7 @@ mod tests {
                 &format!("%{token}%"),
                 &Values {
                     title: "T",
+                    year: Some(1999),
                     season: Some(1),
                     episode: Some(1),
                     extension: "mkv",

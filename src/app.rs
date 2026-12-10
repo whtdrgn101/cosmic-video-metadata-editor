@@ -271,27 +271,29 @@ impl cosmic::Application for AppModel {
             ),
         );
 
-        let view_menu = menu::Tree::with_children(
-            menu::root(fl!("view")).apply(Element::from),
-            menu::items(
-                &KEY_BINDS,
-                vec![
-                    menu::Item::Button(fl!("settings"), None, MenuAction::Settings),
-                    menu::Item::Divider,
-                    menu::Item::Button(fl!("about"), None, MenuAction::About),
-                ],
-            ),
-        );
-
         // The application icon, at the far left of the header bar. Purely
         // decorative: it identifies the window and carries no action, so it is
         // a plain icon rather than a button. The header bar spaces its own
         // start elements, so no padding is needed here.
         let app_icon = icon::icon(icon::from_svg_bytes(APP_ICON)).size(24);
 
+        vec![app_icon.into(), menu::bar(vec![file_menu]).into()]
+    }
+
+    /// Elements to pack at the end of the header bar.
+    ///
+    /// Settings and About are icon buttons here rather than entries in a View
+    /// menu, which is where a COSMIC application keeps them. There is no
+    /// separate way back out, and none is needed: `toggle_context_page` reads
+    /// a second press on the page already showing as a request to close it.
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
         vec![
-            app_icon.into(),
-            menu::bar(vec![file_menu, view_menu]).into(),
+            self.drawer_button(
+                "emblem-system-symbolic",
+                fl!("settings"),
+                ContextPage::Settings,
+            ),
+            self.drawer_button("help-about-symbolic", fl!("about"), ContextPage::About),
         ]
     }
 
@@ -697,6 +699,7 @@ impl AppModel {
             .on_press_maybe(
                 (checked > 0
                     && self.edit.is_applicable_to(self.editable_checked())
+                    && !self.year_is_required()
                     && self.modal.is_none())
                 .then_some(Message::Update),
             );
@@ -997,6 +1000,9 @@ impl AppModel {
         if self.edit.title_is_unusable_as_a_name() {
             return Some(fl!("title-unusable"));
         }
+        if self.year_is_required() {
+            return Some(fl!("needs-year"));
+        }
         if self.edit.series_is_invalid() {
             return Some(fl!("needs-numbers"));
         }
@@ -1005,6 +1011,60 @@ impl AppModel {
         }
 
         None
+    }
+
+    /// A header-bar button that puts `page` in the context drawer.
+    ///
+    /// Marked selected while its own page is the one showing, so the header
+    /// says which drawer is open instead of leaving the user to work it out,
+    /// and labelled by a tooltip because an icon alone does not say what it
+    /// opens.
+    fn drawer_button(
+        &self,
+        icon_name: &'static str,
+        label: String,
+        page: ContextPage,
+    ) -> Element<'_, Message> {
+        let showing = self.core.window.show_context && self.context_page == page;
+
+        tooltip(
+            widget::button::icon(icon::from_name(icon_name).size(16))
+                .selected(showing)
+                .on_press(Message::ToggleContextPage(page)),
+            widget::text::body(label),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    }
+
+    /// Whether a pattern that is about to be used asks for a year nobody has
+    /// typed.
+    ///
+    /// `%Year%` expands to nothing when the field is empty, so a Jellyfin-style
+    /// `%Title% (%Year%)` would quietly produce `Serenity ()`. Refusing with a
+    /// reason is better than writing that: both the year and the pattern are
+    /// the user's, so either one is a fix they can make.
+    ///
+    /// A half-typed year is not reported here. The field already shows its own
+    /// range error, and `EditFields::is_applicable_to` already refuses it, so
+    /// saying it twice in two different ways would only be confusing.
+    fn year_is_required(&self) -> bool {
+        if self.edit.year().is_some() || self.edit.year_is_invalid() {
+            return false;
+        }
+
+        let patterns = self.patterns();
+        let episodic = self.edit.is_episodic();
+
+        // Only the patterns that will actually be applied count: the title
+        // pattern needs a title to compose from, and the file pattern is used
+        // only when renaming was asked for.
+        let in_title = self.edit.title().is_some()
+            && naming::uses_token(patterns.title_pattern(episodic), naming::TOKEN_YEAR);
+        let in_name = self.edit.rename_files
+            && naming::uses_token(patterns.file_pattern(episodic), naming::TOKEN_YEAR);
+
+        in_title || in_name
     }
 
     /// Shows `page` in the context drawer, or closes the drawer if it is
@@ -1654,8 +1714,6 @@ impl PatternField {
 /// Actions reachable from the menu bar and keyboard shortcuts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuAction {
-    About,
-    Settings,
     OpenFolder,
     Rescan,
     ToggleRecursive,
@@ -1667,8 +1725,6 @@ impl menu::action::MenuAction for MenuAction {
 
     fn message(&self) -> Self::Message {
         match self {
-            Self::About => Message::ToggleContextPage(ContextPage::About),
-            Self::Settings => Message::ToggleContextPage(ContextPage::Settings),
             Self::OpenFolder => Message::OpenFolder,
             Self::Rescan => Message::Rescan,
             Self::ToggleRecursive => Message::RecursiveToggled,
@@ -2140,6 +2196,23 @@ mod tests {
     }
 
     #[test]
+    fn both_drawers_are_reachable_from_the_header_bar() {
+        let mut app = AppModel::for_test();
+
+        // Two buttons: settings, then about. They build in every combination
+        // of which page is showing, which is what `selected` is read from.
+        assert_eq!(cosmic::Application::header_end(&app).len(), 2);
+
+        for page in [ContextPage::Settings, ContextPage::About] {
+            let _ = app.update(Message::ToggleContextPage(page));
+
+            assert_eq!(app.context_page, page);
+            assert!(app.core.window.show_context);
+            assert_eq!(cosmic::Application::header_end(&app).len(), 2);
+        }
+    }
+
+    #[test]
     fn the_context_drawer_is_only_built_when_it_is_shown() {
         let mut app = AppModel::for_test();
         assert!(app.context_drawer().is_none());
@@ -2228,6 +2301,7 @@ mod tests {
     fn render(app: &AppModel) {
         let _ = app.view();
         let _ = app.header_start();
+        let _ = app.header_end();
         let _ = app.context_drawer();
     }
 
@@ -2328,10 +2402,6 @@ mod tests {
     fn every_menu_action_maps_to_its_message() {
         use menu::action::MenuAction as _;
 
-        assert!(matches!(
-            MenuAction::About.message(),
-            Message::ToggleContextPage(ContextPage::About)
-        ));
         assert!(matches!(
             MenuAction::OpenFolder.message(),
             Message::OpenFolder
@@ -2581,7 +2651,9 @@ mod tests {
 
     /// Whether the Update button would be pressable in this state.
     fn update_is_enabled(app: &AppModel) -> bool {
-        !app.checked.is_empty() && app.edit.is_applicable_to(app.editable_checked())
+        !app.checked.is_empty()
+            && app.edit.is_applicable_to(app.editable_checked())
+            && !app.year_is_required()
     }
 
     /// The plan the application itself would build for its ticked files.
@@ -3189,6 +3261,8 @@ mod tests {
         let entity = app.entity_named("a.mp4");
         let _ = app.update(Message::RowToggled(entity));
         let _ = app.update(Message::RenameSet(true));
+        // The default film pattern wants a year; this test is about titles.
+        let _ = app.update(Message::YearChanged("2005".to_owned()));
 
         assert_eq!(app.blocking_problem(), Some(fl!("needs-title")));
 
@@ -3199,6 +3273,89 @@ mod tests {
         let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
         assert_eq!(app.blocking_problem(), None);
         assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn update_is_blocked_until_a_year_the_pattern_asks_for_is_typed() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title% (%Year%).%FileExtension%".to_owned(),
+        ));
+        let _ = app.update(Message::RenameSet(true));
+        let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
+
+        assert!(app.year_is_required());
+        assert_eq!(app.blocking_problem(), Some(fl!("needs-year")));
+        assert!(!update_is_enabled(&app));
+
+        let _ = app.update(Message::YearChanged("2005".to_owned()));
+
+        assert!(!app.year_is_required());
+        assert_eq!(app.blocking_problem(), None);
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn a_pattern_that_never_mentions_a_year_does_not_demand_one() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title%.%FileExtension%".to_owned(),
+        ));
+        let _ = app.update(Message::RenameSet(true));
+        let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
+
+        // Naming by title alone was the old default and is still a choice.
+        assert!(!app.year_is_required());
+        assert!(update_is_enabled(&app));
+    }
+
+    #[test]
+    fn a_title_pattern_asking_for_a_year_needs_one_even_without_renaming() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieTitle,
+            "%Title% (%Year%)".to_owned(),
+        ));
+
+        // Nothing is composed from the pattern until there is a title, so an
+        // untouched title field asks for nothing.
+        assert!(!app.year_is_required());
+
+        let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
+        assert!(app.year_is_required());
+        assert!(!update_is_enabled(&app));
+
+        let _ = app.update(Message::YearChanged("2005".to_owned()));
+        assert!(!app.year_is_required());
+    }
+
+    #[test]
+    fn a_half_typed_year_is_reported_by_its_field_and_not_twice() {
+        let mut app = loaded(&["a.mp4"]);
+        let entity = app.entity_named("a.mp4");
+        let _ = app.update(Message::RowToggled(entity));
+        let _ = app.update(Message::PatternChanged(
+            PatternField::MovieFile,
+            "%Title% (%Year%).%FileExtension%".to_owned(),
+        ));
+        let _ = app.update(Message::RenameSet(true));
+        let _ = app.update(Message::TitleChanged("Serenity".to_owned()));
+        let _ = app.update(Message::YearChanged("19".to_owned()));
+
+        // The field shows its own range error; saying "enter a year" beneath
+        // it as well would just be the same complaint in weaker words.
+        assert!(app.edit.year_is_invalid());
+        assert!(!app.year_is_required());
+        assert_eq!(app.blocking_problem(), None);
+        assert!(!update_is_enabled(&app));
     }
 
     #[test]
@@ -3314,8 +3471,8 @@ mod tests {
     #[test]
     fn a_refused_rename_is_reported_in_the_confirmation() {
         let scratch = MetaScratch::new("app-rename-clash");
-        // Both MP4s, so both want `Blade Runner.mp4`. An MKV and an MP4 of the
-        // same film would not clash, since the extension keeps them apart.
+        // Both MP4s, so both want `Blade Runner (1982).mp4`. An MKV and an MP4
+        // of the same film would not clash: the extension keeps them apart.
         let mut app = ready_to_write(&scratch, &["sample.mp4", "silent.mp4"]);
         app.edit.set_title("Blade Runner");
         app.edit.set_rename_files(true);
@@ -3353,14 +3510,7 @@ mod tests {
     // ---------- the settings page ----------
 
     #[test]
-    fn the_settings_page_opens_from_the_view_menu() {
-        use cosmic::widget::menu::action::MenuAction as _;
-
-        assert!(matches!(
-            MenuAction::Settings.message(),
-            Message::ToggleContextPage(ContextPage::Settings)
-        ));
-
+    fn the_settings_page_opens_from_the_header_bar() {
         let mut app = AppModel::for_test();
         let _ = app.update(Message::ToggleContextPage(ContextPage::Settings));
 
@@ -3410,6 +3560,24 @@ mod tests {
         let changes = plan_for(&app);
 
         assert_eq!(changes[0].new_name(), Some("S01E04 - Firefly.mkv"));
+    }
+
+    #[test]
+    fn the_shipped_film_name_carries_the_year_for_jellyfin() {
+        let scratch = MetaScratch::new("app-year-in-name");
+        let mut app = ready_to_write(&scratch, &["sample.mkv"]);
+        app.edit.set_title("Serenity");
+        app.edit.set_year("2005");
+        app.edit.set_rename_files(true);
+
+        // No pattern is set here on purpose: this is what a fresh install does.
+        assert!(!app.patterns_are_customized());
+
+        let changes = plan_for(&app);
+
+        assert_eq!(changes[0].new_name(), Some("Serenity (2005).mkv"));
+        // The tag keeps the title alone; only the file name carries the year.
+        assert_eq!(changes[0].new_title.as_deref(), Some("Serenity"));
     }
 
     #[test]
@@ -3489,7 +3657,7 @@ mod tests {
             .iter()
             .map(|file| file.file_name.as_str())
             .collect();
-        assert_eq!(names, ["Blade Runner.mkv"]);
+        assert_eq!(names, ["Blade Runner (1982).mkv"]);
 
         // And the tick must have followed the file, not been left on a path
         // that is now gone.
@@ -3498,7 +3666,7 @@ mod tests {
 
         // The tick box is the row's own flag, so the rebuilt row has to carry
         // it or the grid would show the file as untouched.
-        let entity = app.entity_named("Blade Runner.mkv");
+        let entity = app.entity_named("Blade Runner (1982).mkv");
         let row = app.table.item(entity).expect("the renamed row");
         assert!(row.checked, "the row should still look ticked");
     }
