@@ -1,6 +1,6 @@
 [package]
 name = "video-metadata-editor"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 # Deliberately BELOW rust-toolchain.toml's pin, and it has to stay that way:
 # the Flatpak builds against org.freedesktop.Sdk.Extension.rust-stable, whose

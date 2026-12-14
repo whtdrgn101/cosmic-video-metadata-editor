@@ -27,19 +27,19 @@
   -->
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/editor.png</image>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.2.0/resources/screenshots/editor.png</image>
       <caption>Tagging a whole season at once, numbered one episode per file</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/library.png</image>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.2.0/resources/screenshots/library.png</image>
       <caption>Every video file in a folder, with its type, size and date</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/confirm.png</image>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.2.0/resources/screenshots/confirm.png</image>
       <caption>Each change is listed for confirmation before a file is touched</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/settings.png</image>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.2.0/resources/screenshots/settings.png</image>
       <caption>Naming patterns decide what each file is called</caption>
     </screenshot>
   </screenshots>
@@ -76,6 +76,19 @@
   </keywords>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.2.0" date="2026-12-14">
+      <description>
+        <p>Packaged as a Flatpak, which meant changing the application's identifier.</p>
+        <ul>
+          <li>Installs as a Flatpak, built on the COSMIC base application</li>
+          <li>The identifier now spells out the project's repository, which is
+          how Flathub finds a project. Preferences are stored against that
+          identifier, so settings return to their defaults once — the naming
+          patterns are the only thing worth setting again</li>
+          <li>Screenshots and the licence now travel with the package</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-10">
       <description>
         <p>Helps Jellyfin identify what it is given, and tidies the window chrome.</p>
