@@ -408,12 +408,19 @@ Rules worth keeping:
   `cargo-sources.json` is generated from `Cargo.lock`, so the two move together
   — regenerate it in the same commit as any dependency change or the build
   fails on a crate it cannot fetch. The git dependencies make this file large.
-- **Permissions start minimal and grow only with evidence.** The application
-  reaches the user's files through the XDG portal, so no `--filesystem` grant
-  for the library is included. If the document portal turns out not to cover
-  renaming a file or creating a sidecar beside it, `--filesystem=xdg-videos` is
-  the narrowest fix — but confirm it is actually needed, because an
-  unnecessary static permission is a rejection reason.
+- **Permissions stay minimal, and that is now tested rather than hoped.** The
+  application reaches the user's files through the XDG portal, so the manifest
+  carries no `--filesystem` grant for the library at all. The open question was
+  whether a folder picked through the portal gives more than read access to the
+  files chosen, since this application both *creates* a file that was never
+  picked — a `.nfo` sidecar — and *moves* one, neither of which is the portal's
+  simple case. Both were confirmed working in the packaged application on
+  2026-12-14: a sidecar written beside a video, and a rename applied to the
+  video itself. That is the whole of what the application does to a user's
+  disk, so the permission set is complete. Do not add `--filesystem=xdg-videos`
+  or anything broader without a specific failure to point at — an unnecessary
+  static permission is a rejection reason, and this one has been shown to be
+  unnecessary.
 - **`--filesystem=xdg-config/cosmic:ro` needs a Flathub linter exception**
   (`finish-args-unnecessary-xdg-config-cosmic-ro-access`), requested in its own
   pull request and explaining which COSMIC settings are read. It is how the

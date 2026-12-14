@@ -165,12 +165,20 @@ flatpak-sources:
 # flatpak-builder catches a build writing back into its own cache, and it cannot
 # get a FUSE mount from inside the Builder flatpak once `--sandbox` is off. The
 # cost is losing that check on a local build, not a different binary.
+#
+# The two screenshot flags are copied from `flathub-build` and are not optional:
+# without them the compose step leaves the metainfo pointing at raw.github\
+# usercontent.com, and the linter fails with `appstream-external-screenshot-url`
+# and `appstream-screenshots-not-mirrored-in-ostree`. They make the build fetch
+# each image and rewrite the URL to Flathub's own media host.
 flatpak-build:
     flatpak run --command=bash org.flatpak.Builder -c '\
         export FLATPAK_BINARY=$(flatpak-spawn --host which flatpak); \
         export FLATPAK_USER_DIR="$HOME/.local/share/flatpak"; \
         exec flatpak-builder --force-clean --keep-build-dirs --user \
             --disable-rofiles-fuse --install-deps-from=flathub --ccache \
+            --mirror-screenshots-url=https://dl.flathub.org/media \
+            --compose-url-policy=full \
             --repo=repo --install builddir {{flatpak-manifest}}'
 
 # Runs the installed Flatpak.
