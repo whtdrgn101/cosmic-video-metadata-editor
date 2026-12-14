@@ -192,13 +192,17 @@ fn substitute(name: &str, values: &Values<'_>) -> Option<String> {
         return Some(values.title.to_owned());
     }
     if name.eq_ignore_ascii_case(TOKEN_YEAR) {
-        return Some(values.year.map_or_default(|year| year.to_string()));
+        return Some(
+            values
+                .year
+                .map_or_else(String::new, |year| year.to_string()),
+        );
     }
     if name.eq_ignore_ascii_case(TOKEN_SEASON) {
-        return Some(values.season.map_or_default(pad));
+        return Some(values.season.map_or_else(String::new, pad));
     }
     if name.eq_ignore_ascii_case(TOKEN_EPISODE) {
-        return Some(values.episode.map_or_default(pad));
+        return Some(values.episode.map_or_else(String::new, pad));
     }
     if name.eq_ignore_ascii_case(TOKEN_EXTENSION) {
         return Some(values.extension.to_owned());

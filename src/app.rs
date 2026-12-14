@@ -223,7 +223,7 @@ impl cosmic::Application for AppModel {
     type Flags = ();
     type Message = Message;
 
-    const APP_ID: &'static str = "io.github.whtdrgn101.VideoMetadataEditor";
+    const APP_ID: &'static str = "io.github.whtdrgn101.cosmic-video-metadata-editor";
 
     fn core(&self) -> &cosmic::Core {
         &self.core
@@ -2748,7 +2748,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let handler = cosmic_config::Config::with_custom_path(
-            "io.github.whtdrgn101.VideoMetadataEditorTest",
+            "io.github.whtdrgn101.cosmic-video-metadata-editor-test",
             <Config as cosmic_config::CosmicConfigEntry>::VERSION,
             dir.clone(),
         )

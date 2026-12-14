@@ -1,5 +1,5 @@
 app-title = Video Metadata Editor
-app-comment = Allows the editing of movie and tv-series metadata for video files
+app-comment = Tag ripped films and TV series
 app-keywords = video;metadata;media;movies;tv;mkv;mp4;
 git-description = Git commit {$hash} on {$date}
 

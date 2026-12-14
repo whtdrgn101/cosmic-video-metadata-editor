@@ -1,7 +1,7 @@
 # Name of the application's binary.
 name := 'video-metadata-editor'
 # The unique ID of the application.
-appid := 'io.github.whtdrgn101.VideoMetadataEditor'
+appid := 'io.github.whtdrgn101.cosmic-video-metadata-editor'
 
 # Path to root file system, which defaults to `/`.
 rootdir := ''
@@ -128,3 +128,72 @@ tag version:
     git commit --amend
     git tag -a {{version}} -m ''
 
+# --- Flatpak packaging -------------------------------------------------------
+# The manifest lives in `flatpak/` and is named after `appid`. Note that the
+# Flatpak builds against org.freedesktop.Sdk.Extension.rust-stable, which is
+# older than `rust-toolchain.toml`'s pin -- see the `rust-version` note in
+# Cargo.toml before raising the MSRV, or these recipes stop building.
+flatpak-manifest := 'flatpak' / appid + '.json'
+
+# Every dependency has to be declared as a source because the Flatpak build runs
+# with no network. Re-run this after any change to Cargo.lock, or the build will
+# fail on a crate it cannot fetch. Needs `uv`; the script carries its own
+# dependency metadata.
+#
+# Regenerates flatpak/cargo-sources.json from Cargo.lock
+flatpak-sources:
+    mkdir -p .flatpak/tools
+    curl -sSL -o .flatpak/tools/flatpak-cargo-generator.py \
+        https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+    uv run --script .flatpak/tools/flatpak-cargo-generator.py \
+        Cargo.lock -o {{ 'flatpak' / 'cargo-sources.json' }}
+
+# Builds and installs the Flatpak for the current user.
+#
+# This deliberately calls `flatpak-builder` rather than Flathub's `flathub-build`
+# wrapper. That wrapper passes `--sandbox`, which refuses a `dir` source pointing
+# outside the manifest's own directory -- so the `"path": ".."` that makes a
+# local build read this checkout cannot work under it. The two are only
+# reconcilable once the source becomes a `git` source pinned to a tag and a
+# commit, which is what a Flathub submission uses anyway; at that point
+# `flathub-build` is the right command and this recipe should go.
+#
+# The two exports are what the wrapper sets so that a builder running inside its
+# own sandbox installs into the host's user installation.
+#
+# `--disable-rofiles-fuse` is needed for the same reason: rofiles-fuse is how
+# flatpak-builder catches a build writing back into its own cache, and it cannot
+# get a FUSE mount from inside the Builder flatpak once `--sandbox` is off. The
+# cost is losing that check on a local build, not a different binary.
+flatpak-build:
+    flatpak run --command=bash org.flatpak.Builder -c '\
+        export FLATPAK_BINARY=$(flatpak-spawn --host which flatpak); \
+        export FLATPAK_USER_DIR="$HOME/.local/share/flatpak"; \
+        exec flatpak-builder --force-clean --keep-build-dirs --user \
+            --disable-rofiles-fuse --install-deps-from=flathub --ccache \
+            --repo=repo --install builddir {{flatpak-manifest}}'
+
+# Runs the installed Flatpak.
+flatpak-run:
+    flatpak run {{appid}}
+
+# Checks the manifest and the appstream metadata the way Flathub does.
+flatpak-lint:
+    flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest {{flatpak-manifest}}
+    flatpak run --command=flatpak-builder-lint org.flatpak.Builder appstream {{ 'target' / 'xdgen' / 'app.metainfo.xml' }}
+
+# The two checks above run before a build. These run after one, against what
+# `flatpak-build` actually produced, and are stricter: the composed appstream is
+# where a missing screenshot is caught, which the pre-build `appstream` check
+# cannot see. `flathub-build` fixes these directory names, so they are not
+# configurable here.
+#
+# Checks the built artifacts the way Flathub does
+flatpak-lint-built:
+    flatpak run --command=flatpak-builder-lint org.flatpak.Builder builddir builddir
+    flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo
+
+# Removes the installed Flatpak and flatpak-builder's working directories.
+flatpak-clean:
+    -flatpak uninstall -y --user {{appid}}
+    rm -rf .flatpak-builder build repo

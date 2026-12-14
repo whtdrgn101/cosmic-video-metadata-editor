@@ -1,0 +1,64 @@
+{
+  "$schema": "https://raw.githubusercontent.com/flatpak/flatpak-builder/main/data/flatpak-manifest.schema.json",
+  "id": "io.github.whtdrgn101.cosmic-video-metadata-editor",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "base": "com.system76.Cosmic.BaseApp",
+  "base-version": "stable",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "command": "video-metadata-editor",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--talk-name=com.system76.CosmicSettingsDaemon",
+    "--talk-name=com.system76.CosmicSettingsDaemon.*",
+    "--filesystem=xdg-config/cosmic:ro"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_HOME": "/run/build/cosmic-video-metadata-editor/cargo"
+    }
+  },
+  "modules": [
+    {
+      "name": "cosmic-video-metadata-editor",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo --offline fetch --manifest-path Cargo.toml --verbose",
+        "cargo --offline build --release --locked --verbose",
+        "install -Dm0755 ./target/release/video-metadata-editor /app/bin/video-metadata-editor",
+        "install -Dm0644 ./target/xdgen/app.desktop /app/share/applications/io.github.whtdrgn101.cosmic-video-metadata-editor.desktop",
+        "install -Dm0644 ./target/xdgen/app.metainfo.xml /app/share/metainfo/io.github.whtdrgn101.cosmic-video-metadata-editor.metainfo.xml",
+        "install -Dm0644 ./resources/icons/hicolor/scalable/apps/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.whtdrgn101.cosmic-video-metadata-editor.svg",
+        "install -Dm0644 ./LICENSE /app/share/licenses/io.github.whtdrgn101.cosmic-video-metadata-editor/LICENSE"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "..",
+          "skip": [
+            ".cargo",
+            ".git",
+            ".flatpak-builder",
+            ".flatpak",
+            ".zed",
+            "build",
+            "dist",
+            "flatpak",
+            "repo",
+            "target",
+            "vendor",
+            "vendor.tar"
+          ]
+        },
+        "cargo-sources.json"
+      ]
+    }
+  ]
+}

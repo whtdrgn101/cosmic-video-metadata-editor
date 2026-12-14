@@ -59,9 +59,24 @@ call sites that had always been clean locally.
 
 To upgrade the toolchain: bump `channel`, run `just lint`, fix whatever the new
 clippy finds, and commit the bump together with its fixes. Never bump it in a
-commit that does anything else. `rust-version` in `Cargo.toml` tracks the same
-number so `clippy::incompatible_msrv` catches a newer API slipping in;
-`Option::map_or_default` already requires 1.100.
+commit that does anything else.
+
+**`rust-version` in `Cargo.toml` is deliberately *lower* than that pin, and the
+gap is load-bearing.** The Flatpak builds against
+`org.freedesktop.Sdk.Extension.rust-stable`, whose newest release anywhere is
+1.98.1 — the 26.08 branch this application targets ships 1.98.0. So 1.98 is the
+real ceiling for anything that has to compile in a package, and `rust-version`
+records it. Nothing else in the dependency graph asks for more than 1.93
+(libcosmic), so this crate was the only thing standing between the project and
+a working Flatpak; `Option::map_or_default` was the single 1.100 API in use and
+is now `map_or_else(String::new, …)`, which is what `app.rs` already used.
+
+Development still happens on the pinned 1.100.1, because its clippy is
+stricter. The two numbers do different jobs: the pin keeps lints reproducible,
+and `rust-version` is what `clippy::incompatible_msrv` reads, so reaching for a
+1.99-or-newer API fails `just check` on the author's machine rather than inside
+a Flatpak build nobody runs until release. **Raising `rust-version` breaks
+packaging** — check what the SDK extension actually ships before touching it.
 
 **Lint levels live in `Cargo.toml`, not on the command line.** The `[lints.rust]`
 and `[lints.clippy]` tables are what make pedantic clippy apply to `cargo
@@ -192,6 +207,8 @@ src/
     edit.rs          EditFields: the editor's values and their validity rules
 i18n/en/video_metadata_editor.ftl   every user-facing string
 resources/           desktop entry, appstream metadata, app icon
+flatpak/             the Flatpak manifest, named for the app id, and cargo-sources.json
+LICENSE              MPL-2.0, installed into the package; Flathub requires it
 build.rs             expands the desktop entry and metainfo from the .ftl via xdgen
 clippy.toml          `doc-valid-idents` only; lint *levels* stay in Cargo.toml
 ```
@@ -361,6 +378,82 @@ there leaves the file's name untouched — a far easier state to recover from th
 a renamed file with stale metadata. The existence check inside `rename` cannot
 close the race with the plan completely, but it means winning that race is the
 only way to lose data.
+
+## Packaging
+
+The application ships as a Flatpak. `flatpak/` holds the manifest, named after
+the app id, plus the generated `cargo-sources.json`. `just flatpak-sources`,
+`flatpak-build`, `flatpak-run`, `flatpak-lint` and `flatpak-clean` wrap the
+whole loop; `flatpak-build` and `flatpak-lint` need `org.flatpak.Builder`
+installed from Flathub.
+
+**The app id is `io.github.whtdrgn101.cosmic-video-metadata-editor`, and the
+hyphens are not cosmetic.** Flathub derives a repository URL from the id and
+requires it to resolve, so the id has to spell the repository exactly:
+`io.github.whtdrgn101.VideoMetadataEditor` pointed at a 404, because GitHub
+matches repository names case-insensitively but treats hyphens literally. A
+hyphen is legal in the final component only — 276 Flathub applications use one.
+The id also keys `cosmic-config`, so changing it again orphans every stored
+preference, and Flathub treats a rename as a resubmission. It is settled.
+
+libcosmic's `single-instance` feature is what made the hyphen safe to adopt:
+`dbus_activation::object_path` rewrites `-` to `_` before building the object
+path, and D-Bus permits hyphens in a bus name even though an object path
+forbids them. Without that rewrite the application would have failed to serve
+its own activation interface at startup.
+
+Rules worth keeping:
+
+- **Every dependency is a declared source, because the build has no network.**
+  `cargo-sources.json` is generated from `Cargo.lock`, so the two move together
+  — regenerate it in the same commit as any dependency change or the build
+  fails on a crate it cannot fetch. The git dependencies make this file large.
+- **Permissions start minimal and grow only with evidence.** The application
+  reaches the user's files through the XDG portal, so no `--filesystem` grant
+  for the library is included. If the document portal turns out not to cover
+  renaming a file or creating a sidecar beside it, `--filesystem=xdg-videos` is
+  the narrowest fix — but confirm it is actually needed, because an
+  unnecessary static permission is a rejection reason.
+- **`--filesystem=xdg-config/cosmic:ro` needs a Flathub linter exception**
+  (`finish-args-unnecessary-xdg-config-cosmic-ro-access`), requested in its own
+  pull request and explaining which COSMIC settings are read. It is how the
+  application follows the desktop's theme.
+- **The metainfo must carry screenshots before any Flathub submission.** They
+  are mandatory for a graphical application, exactly one must be
+  `type="default"`, and each image URL must be pinned to a tag or a commit
+  rather than a branch. `resources/app.metainfo.xml` holds a commented template.
+- **Flathub forbids AI-generated or AI-assisted manifests outright**, and
+  disclosure does not exempt them. It also forbids AI tools from opening the
+  submission pull request or writing its commit messages and descriptions.
+  Other generated material has to be disclosed and is judged at reviewer
+  discretion. Anything in `flatpak/` is therefore the author's to write.
+- **The icon's SPDX header has to stay short, and the design notes belong
+  inside the root element.** `flatpak build-export` validates every exported
+  icon with gdk-pixbuf, which identifies an SVG by sniffing for `<svg` near the
+  start of the file. A long comment above the root element pushed it to byte
+  625 and the build failed at the very last step with "Format not recognized",
+  after compiling every crate. One line of licence header leaves it at byte 81,
+  which is found. `flatpak-validate-icon 512 512 <path>` reproduces the check in
+  a second, without a build.
+- **A local build cannot use Flathub's `flathub-build` wrapper.** That wrapper
+  passes `--sandbox`, which refuses the `dir` source's `"path": ".."` — so the
+  layout Orbit documents for a local build is incompatible with the command
+  Orbit documents for building it. `just flatpak-build` calls `flatpak-builder`
+  directly instead, and additionally needs `--disable-rofiles-fuse`, because
+  rofiles-fuse cannot get a FUSE mount from inside the Builder flatpak once
+  `--sandbox` is off. Both go away when the source becomes a `git` source
+  pinned to a tag, which is what a Flathub submission uses.
+- **`just flatpak-lint` runs before a build and `flatpak-lint-built` after
+  one.** Only the second composes the appstream, which is where
+  `metainfo-missing-screenshots` is caught — the pre-build check passes without
+  them.
+- **Orbit is a separate step from the package.** `orbit.system76.com/contribute`
+  files a catalogue entry — name, description, repository, a *direct* icon URL
+  and developer — as JSON in a fork of `cosmic-ext-orbit.github.io`. A
+  `github.com/.../blob/...` link serves HTML and will not render; the icon
+  needs the `raw.githubusercontent.com` form. Standalone applications package
+  to Flathub, not to `pop-os/cosmic-flatpak`, which is for Panel and Dock
+  applets.
 
 ## Conventions
 

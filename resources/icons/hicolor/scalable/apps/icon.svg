@@ -1,17 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!--
-  SPDX-License-Identifier: MPL-2.0
-
-  The application icon: a television showing a play triangle, with a title bar
-  and a second metadata field beneath it. Television for the TV series, the
-  play triangle for video, the two bars for the metadata being edited.
-
-  Drawn on the 128px grid freedesktop uses, with the artwork inset 8px so it
-  does not touch the edge. The metadata bars are horizontal and the stand is a
-  single block rather than two legs, because both survive being scaled down to
-  24px; an earlier version with a narrow column of bars and thin legs did not.
--->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!--
+    Keep this comment INSIDE the root element. gdk-pixbuf identifies an SVG by
+    sniffing for `<svg` near the start of the file, and `flatpak build-export`
+    refuses an icon it cannot identify with "Format not recognized". The
+    licence header above leaves `<svg` at byte 81, which it finds; the design
+    notes below used to sit above it and pushed it to byte 625, which failed
+    the Flatpak build at the very last step.
+
+    The application icon: a television showing a play triangle, with a title
+    bar and a second metadata field beneath it. Television for the TV series,
+    the play triangle for video, the two bars for the metadata being edited.
+
+    Drawn on the 128px grid freedesktop uses, with the artwork inset 8px so it
+    does not touch the edge. The metadata bars are horizontal and the stand is
+    a single block rather than two legs, because both survive being scaled down
+    to 24px; an earlier version with a narrow column of bars and thin legs did
+    not.
+  -->
   <defs>
     <linearGradient id="base" x1="0" y1="0" x2="0.3" y2="1">
       <stop offset="0" stop-color="#8B5CF6"/>

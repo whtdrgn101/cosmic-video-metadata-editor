@@ -1,10 +1,10 @@
 [Desktop Entry]
 Name=Video Metadata Editor
-Comment=Allows the editing of movie and tv-series metadata for video files
+Comment=Tag ripped films and TV series
 Type=Application
-Icon=io.github.whtdrgn101.VideoMetadataEditor
+Icon=io.github.whtdrgn101.cosmic-video-metadata-editor
 Exec=video-metadata-editor
 Terminal=false
 StartupNotify=true
-Categories=AudioVideo;Video;AudioVideoEditing;Utility;
+Categories=AudioVideo;Video;AudioVideoEditing;
 Keywords=video;metadata;media;movies;tv;mkv;mp4;

@@ -264,7 +264,7 @@ pub fn plan_for(
     if target.exists() && own.as_deref() != Some(target.as_path()) {
         let name = target
             .file_name()
-            .map_or_default(|name| name.to_string_lossy().into_owned());
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
 
         return Some(Err(Problem::Exists(name)));
     }
@@ -282,7 +282,7 @@ pub fn write(path: &Path, contents: &str) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     let stem = path
         .file_name()
-        .map_or_default(|name| name.to_string_lossy().into_owned());
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let pid = std::process::id();
 
     for attempt in 0..u16::MAX {

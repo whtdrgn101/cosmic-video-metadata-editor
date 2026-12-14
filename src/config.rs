@@ -136,7 +136,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let handler = cosmic_config::Config::with_custom_path(
-            "io.github.whtdrgn101.VideoMetadataEditorTest",
+            "io.github.whtdrgn101.cosmic-video-metadata-editor-test",
             Config::VERSION,
             dir.clone(),
         )
@@ -244,7 +244,9 @@ mod tests {
     fn a_handler_can_be_opened_for_an_application_id() {
         // Uses the real lookup path, but only reads: `cosmic-config` creates the
         // directory for the id and nothing else until a write.
-        assert!(Config::handler("io.github.whtdrgn101.VideoMetadataEditorTest").is_some());
+        assert!(
+            Config::handler("io.github.whtdrgn101.cosmic-video-metadata-editor-test").is_some()
+        );
     }
 
     #[test]

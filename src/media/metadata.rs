@@ -131,7 +131,7 @@ pub fn summarize(outcomes: &[WriteOutcome]) -> WriteReport {
                 let name = outcome
                     .path
                     .file_name()
-                    .map_or_default(|name| name.to_string_lossy().into_owned());
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
                 report.failures.push((name, error.clone()));
             }
         }
@@ -224,7 +224,7 @@ pub fn write(path: &Path, fields: &EditFields) -> Result<(), MetadataError> {
 fn extension_of(path: &Path) -> String {
     path.extension()
         .or_else(|| path.file_name())
-        .map_or_default(|name| name.to_string_lossy().into_owned())
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
 /// Why a file cannot be given the name its pattern produced.
@@ -297,7 +297,7 @@ impl PlannedChange {
 
         Some(
             path.file_name()
-                .map_or_default(|name| name.to_string_lossy().into_owned()),
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         )
     }
 
@@ -310,7 +310,7 @@ impl PlannedChange {
     pub fn file_name(&self) -> String {
         self.path
             .file_name()
-            .map_or_default(|name| name.to_string_lossy().into_owned())
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     }
 }
 
@@ -393,7 +393,7 @@ fn flag_sidecar_clashes(changes: &mut [PlannedChange]) {
         if let Some(first) = claimed.insert(target.clone(), index) {
             let name = target
                 .file_name()
-                .map_or_default(|name| name.to_string_lossy().into_owned());
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
 
             problems.push((first, nfo::Problem::Duplicate(name.clone())));
             problems.push((index, nfo::Problem::Duplicate(name)));
@@ -733,7 +733,7 @@ fn temp_path(path: &Path) -> Result<PathBuf, MetadataError> {
     let parent = path.parent().unwrap_or(Path::new("."));
     let stem = path
         .file_name()
-        .map_or_default(|name| name.to_string_lossy().into_owned());
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let pid = std::process::id();
     for attempt in 0..u16::MAX {
         let candidate = parent.join(format!(".{stem}.{pid}.{attempt}.{TEMP_SUFFIX}"));

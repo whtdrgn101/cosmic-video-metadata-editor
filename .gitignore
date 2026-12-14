@@ -16,3 +16,9 @@ debian/*
 # Coverage artifacts
 *.profraw
 *.profdata
+
+# flatpak-builder working directories
+.flatpak-builder/
+build/
+repo/
+.flatpak/

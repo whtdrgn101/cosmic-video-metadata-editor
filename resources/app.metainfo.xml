@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.whtdrgn101.VideoMetadataEditor</id>
+  <id>io.github.whtdrgn101.cosmic-video-metadata-editor</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <name>Video Metadata Editor</name>
-  <summary>Allows the editing of movie and tv-series metadata for video files</summary>
+  <summary>Tag ripped films and TV series</summary>
   <developer id="io.github.whtdrgn101">
     <name>whtdrgn101</name>
   </developer>
@@ -19,21 +19,44 @@
       series.
     </p>
   </description>
-  <icon type="remote" width="64" height="64" scale="1">
-    https://github.com/whtdrgn101/cosmic-video-metadata-editor/raw/main/resources/icons/hicolor/scalable/apps/icon.svg
-  </icon>
+  <!--
+    The tag in these URLs must exist and be pushed before a Flathub
+    submission: the linter refuses a branch URL, and the compose step
+    downloads each image to mirror it. Bump the tag here whenever the
+    screenshots are retaken.
+  -->
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/editor.png</image>
+      <caption>Tagging a whole season at once, numbered one episode per file</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/library.png</image>
+      <caption>Every video file in a folder, with its type, size and date</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/confirm.png</image>
+      <caption>Each change is listed for confirmation before a file is touched</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/whtdrgn101/cosmic-video-metadata-editor/1.1.0/resources/screenshots/settings.png</image>
+      <caption>Naming patterns decide what each file is called</caption>
+    </screenshot>
+  </screenshots>
+  <branding>
+    <color type="primary" scheme_preference="light">#C7D2FE</color>
+    <color type="primary" scheme_preference="dark">#1E1B4B</color>
+  </branding>
   <url type="homepage">https://github.com/whtdrgn101/cosmic-video-metadata-editor</url>
   <url type="bugtracker">https://github.com/whtdrgn101/cosmic-video-metadata-editor/issues</url>
   <url type="vcs-browser">https://github.com/whtdrgn101/cosmic-video-metadata-editor</url>
-  <launchable type="desktop-id">io.github.whtdrgn101.VideoMetadataEditor.desktop</launchable>
+  <launchable type="desktop-id">io.github.whtdrgn101.cosmic-video-metadata-editor.desktop</launchable>
   <provides>
     <id>com.system76.CosmicApplication</id>
-    <binaries>
-      <binary>video-metadata-editor</binary>
-    </binaries>
+    <binary>video-metadata-editor</binary>
   </provides>
   <requires>
-    <display_length compare="ge">360</display_length>
+    <display_length compare="ge">1024</display_length>
   </requires>
   <supports>
     <control>keyboard</control>
@@ -44,7 +67,6 @@
     <category>AudioVideo</category>
     <category>Video</category>
     <category>AudioVideoEditing</category>
-    <category>Utility</category>
   </categories>
   <keywords>
     <keyword>video</keyword>
